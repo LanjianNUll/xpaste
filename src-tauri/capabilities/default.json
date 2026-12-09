@@ -4,7 +4,8 @@
   "windows": [
     "main",
     "popup",
-    "editor"
+    "editor",
+    "capture"
   ],
   "permissions": [
     "core:default",

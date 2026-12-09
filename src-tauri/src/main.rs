@@ -1,6 +1,7 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capture;
 mod classify;
 mod clipboard;
 mod db;
@@ -78,6 +79,20 @@ impl HotkeySpec {
         }
     }
 
+    /// 截图快捷键的平台默认值。
+    ///
+    /// Windows 上 Alt+A 不与系统快捷键冲突；macOS 上 ⌘⇧A 也避开了系统的
+    /// ⌘⇧4 / ⌘⇧5（系统截图），以及微信的 Ctrl+⌘A。
+    fn default_capture_for_platform() -> &'static str {
+        if cfg!(target_os = "windows") {
+            "Alt+A"
+        } else if cfg!(target_os = "macos") {
+            "Cmd+Shift+A"
+        } else {
+            "Ctrl+Shift+A"
+        }
+    }
+
     /// Windows 虚拟键码，A-Z 恰好对应 0x41-0x5A。
     #[cfg(target_os = "windows")]
     fn virtual_key_code(&self) -> u32 {
@@ -136,12 +151,16 @@ fn single_letter(token: &str) -> Option<char> {
 ///
 /// Windows 走低级键盘钩子：可以抢占系统已占用的 Win 组合键；
 /// 其余平台走 tauri-plugin-global-shortcut（macOS 底层是 Carbon 热键注册）。
+///
+/// 两套实现都按"槽位"注册：面板和截图各占一个槽位，换绑只影响自己，
+/// 不会把另一条热键从系统里注销掉。
 #[cfg(target_os = "windows")]
 fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
     let spec = HotkeySpec::parse(hotkey);
     let app_handle = app.clone();
 
     keyboard_hook::register_hotkey(
+        "popup",
         spec.virtual_key_code(),
         spec.ctrl,
         spec.alt,
@@ -156,9 +175,46 @@ fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
     )
 }
 
+/// Windows：注册截图热键。
+#[cfg(target_os = "windows")]
+fn apply_capture_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
+    let spec = HotkeySpec::parse(hotkey);
+    let app_handle = app.clone();
+
+    keyboard_hook::register_hotkey(
+        "capture",
+        spec.virtual_key_code(),
+        spec.ctrl,
+        spec.alt,
+        spec.shift,
+        spec.meta,
+        move || {
+            let handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move { capture::start(&handle) });
+        },
+    )
+}
+
+/// 非 Windows：按槽位注册一条系统全局快捷键。
+///
+/// 早期实现是"先 `unregister_all()` 再注册"，那在只有一条热键时没问题；
+/// 现在有面板和截图两条热键，全量注销会把另一条也一起干掉，
+/// 所以改成记录每个槽位当前注册的是哪个组合键，换绑时只注销自己那一条。
 #[cfg(not(target_os = "windows"))]
-fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
+fn register_global_shortcut<F>(
+    app: &tauri::AppHandle,
+    slot: &'static str,
+    hotkey: &str,
+    action: F,
+) -> Result<(), String>
+where
+    F: Fn(&tauri::AppHandle) + Send + Sync + 'static,
+{
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, Modifiers, Shortcut};
+
+    static REGISTERED: OnceLock<Mutex<HashMap<&'static str, Shortcut>>> = OnceLock::new();
 
     let spec = HotkeySpec::parse(hotkey);
     let code = spec
@@ -181,23 +237,48 @@ fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
 
     let shortcut = Shortcut::new((!modifiers.is_empty()).then_some(modifiers), code);
     let manager = app.global_shortcut();
-    // 换绑前先清掉旧组合键，否则旧键会一直留在系统里，两个键都能唤起面板。
-    let _ = manager.unregister_all();
+    let registry = REGISTERED.get_or_init(|| Mutex::new(HashMap::new()));
+
+    if let Ok(mut map) = registry.lock() {
+        if let Some(previous) = map.remove(slot) {
+            let _ = manager.unregister(previous);
+        }
+    }
 
     manager
         .on_shortcut(shortcut, move |app, _shortcut, event| {
-            // 快捷键的按下和松开各回调一次：只在按下时唤起面板。
-            // 若不过滤，松开时会再 toggle 一次，面板刚弹出就被关掉，
-            // 表现为「按住快捷键才能看到面板，一松手就消失」。
+            // 快捷键的按下和松开各回调一次：只在按下时触发。
+            // 若不过滤，松开时会再触发一次，表现为「按住快捷键才有效，一松手就取消」。
             if event.state() != tauri_plugin_global_shortcut::ShortcutState::Pressed {
                 return;
             }
-            let handle = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = window_controller::toggle_popup(&handle);
-            });
+            action(app);
         })
-        .map_err(|error| format!("注册全局快捷键失败：{error}"))
+        .map_err(|error| format!("注册全局快捷键失败：{error}"))?;
+
+    if let Ok(mut map) = registry.lock() {
+        map.insert(slot, shortcut);
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
+    register_global_shortcut(app, "popup", hotkey, |app| {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = window_controller::toggle_popup(&handle);
+        });
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_capture_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
+    register_global_shortcut(app, "capture", hotkey, |app| {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move { capture::start(&handle) });
+    })
 }
 
 struct AppState {
@@ -693,6 +774,35 @@ async fn set_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<(), String>
     apply_hotkey(&app, &hotkey)
 }
 
+/// 截图快捷键的配置文件。
+///
+/// 和面板热键一样单独存一个文件：两者互不影响，改一个不会动到另一个。
+fn capture_hotkey_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    Ok(config_dir.join("capture_hotkey.txt"))
+}
+
+#[tauri::command]
+async fn get_capture_hotkey(app: tauri::AppHandle) -> Result<String, String> {
+    let path = capture_hotkey_path(&app)?;
+    if path.exists() {
+        std::fs::read_to_string(path).map_err(|e| e.to_string())
+    } else {
+        Ok(HotkeySpec::default_capture_for_platform().to_string())
+    }
+}
+
+#[tauri::command]
+async fn set_capture_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<(), String> {
+    let path = capture_hotkey_path(&app)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, &hotkey).map_err(|e| e.to_string())?;
+
+    apply_capture_hotkey(&app, &hotkey)
+}
+
 /// 当前是否已被授予「辅助功能」权限（只查询，不弹窗）。
 ///
 /// 供前端在设置页/错误提示里判断要不要给"去授权"入口，非 macOS 平台恒为 true。
@@ -933,9 +1043,11 @@ fn main() {
             };
 
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let capture_item = MenuItem::with_id(app, "capture", "截图", true, None::<&str>)?;
             let separator = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出应用", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &separator, &quit_item])?;
+            let menu =
+                Menu::with_items(app, &[&show_item, &capture_item, &separator, &quit_item])?;
 
             let app_handle_for_click = app.handle().clone();
             let app_handle_for_menu = app.handle().clone();
@@ -966,6 +1078,9 @@ fn main() {
                                 let _ = window.show();
                                 let _ = window.set_focus();
                             }
+                        }
+                        "capture" => {
+                            capture::start(&app_handle_for_menu);
                         }
                         "quit" => {
                             println!("Menu: Quit application");
@@ -1014,13 +1129,14 @@ fn main() {
                 });
             }
 
-            // 两个浮层窗口都要脱离默认的「空间归属」：
+            // 三个浮层窗口都要脱离默认的「空间归属」：
             //  - 面板：全屏应用里呼出时不能被系统丢到桌面
             //  - 编辑器：与面板成组出现，通常落在同一个空间
+            //  - 截图：必须盖在用户正在看的那个空间之上，否则用户截的是别的桌面
             // 不设这一步，全屏场景下窗口会被放到桌面上，看起来像"没反应"。
             // AppKit 的对象只能在主线程收发消息，setup 正好在主线程。
             #[cfg(target_os = "macos")]
-            for label in ["popup", "editor"] {
+            for label in ["popup", "editor", "capture"] {
                 let Some(window) = app.get_webview_window(label) else {
                     continue;
                 };
@@ -1062,6 +1178,17 @@ fn main() {
                 });
             }
 
+            // 截图浮层同理：收起时只隐藏，冻结帧由 capture 模块自己丢弃
+            if let Some(capture_window) = app.get_webview_window("capture") {
+                let window = capture_window.clone();
+                let _ = capture_window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                });
+            }
+
             // 注册全局快捷键
             //
             // 读取保存的配置；空值以及历史上的 Windows 默认值都回落到当前平台默认键
@@ -1086,6 +1213,36 @@ fn main() {
 
             apply_hotkey(app.handle(), &hotkey_str)
                 .map_err(|error| format!("注册快捷键失败：{error}"))?;
+
+            // 自测入口：设置环境变量 XPASTE_DEBUG_CAPTURE=1 时，启动后自动进入一次截图。
+            // 截图链路依赖 macOS 的 TCC 授权，出问题时最费劲的是"没法稳定复现"——
+            // 全局热键没法用脚本模拟，这个入口让浮层的显示问题可以直接从日志里看。
+            // 不设这个变量时完全没有副作用。
+            if std::env::var("XPASTE_DEBUG_CAPTURE").is_ok() {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                    tauri::async_runtime::spawn(async move { capture::start(&handle) });
+                });
+            }
+
+            // 截图热键：独立的一份配置，空值回落到平台默认键。
+            let capture_hotkey_file = config_dir.join("capture_hotkey.txt");
+            let saved_capture_hotkey =
+                std::fs::read_to_string(&capture_hotkey_file).unwrap_or_default();
+            let capture_hotkey_str = {
+                let trimmed = saved_capture_hotkey.trim();
+                if trimmed.is_empty() {
+                    let default_hotkey = HotkeySpec::default_capture_for_platform().to_string();
+                    let _ = std::fs::write(&capture_hotkey_file, &default_hotkey);
+                    default_hotkey
+                } else {
+                    trimmed.to_string()
+                }
+            };
+
+            apply_capture_hotkey(app.handle(), &capture_hotkey_str)
+                .map_err(|error| format!("注册截图快捷键失败：{error}"))?;
 
             // macOS 的 Dock 图标：默认隐藏，只留顶部菜单栏的状态项。
             //
@@ -1130,6 +1287,16 @@ fn main() {
             get_cursor_position,
             get_hotkey,
             set_hotkey,
+            get_capture_hotkey,
+            set_capture_hotkey,
+            capture::capture_frame,
+            capture::capture_log,
+            capture::capture_commit,
+            capture::capture_commit_image,
+            capture::capture_cancel,
+            capture::check_screen_recording_permission,
+            capture::request_screen_recording_permission,
+            capture::open_screen_recording_settings,
             delete_history_item,
             delete_history_items,
             delete_history_by_format,

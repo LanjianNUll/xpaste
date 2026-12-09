@@ -2,7 +2,7 @@ import type { ClipboardItem, HistoryPage, HistoryPageQuery, ItemSource } from "@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { isEnabled, enable, disable } from "@tauri-apps/plugin-autostart";
-import { defaultHotkey } from "@/services/platform";
+import { defaultHotkey, defaultCaptureHotkey } from "@/services/platform";
 
 export interface ClipboardSdk {
   fetchHistory(query?: string, limit?: number): Promise<ClipboardItem[]>;
@@ -330,6 +330,41 @@ export async function setHotkey(hotkey: string): Promise<void> {
   } catch (err) {
     throw err;
   }
+}
+
+export async function getCaptureHotkey(): Promise<string> {
+  try {
+    return await invoke<string>("get_capture_hotkey");
+  } catch {
+    return defaultCaptureHotkey;
+  }
+}
+
+export async function setCaptureHotkey(hotkey: string): Promise<void> {
+  await invoke<void>("set_capture_hotkey", { hotkey });
+}
+
+/** 是否已授予 macOS「屏幕录制」权限（非 macOS 恒为 true）。 */
+export async function hasScreenRecordingPermission(): Promise<boolean> {
+  try {
+    return await invoke<boolean>("check_screen_recording_permission");
+  } catch {
+    return false;
+  }
+}
+
+/** 触发系统授权引导并返回此刻的状态。 */
+export async function requestScreenRecordingPermission(): Promise<boolean> {
+  try {
+    return await invoke<boolean>("request_screen_recording_permission");
+  } catch {
+    return false;
+  }
+}
+
+/** 跳到「系统设置 → 隐私与安全性 → 屏幕录制」。 */
+export async function openScreenRecordingSettings(): Promise<void> {
+  await invoke<void>("open_screen_recording_settings");
 }
 
 export async function isAutostartEnabled(): Promise<boolean> {

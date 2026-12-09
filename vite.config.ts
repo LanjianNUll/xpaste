@@ -14,7 +14,8 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, "index.html"),
         popup: resolve(__dirname, "popup.html"),
-        editor: resolve(__dirname, "editor.html")
+        editor: resolve(__dirname, "editor.html"),
+        capture: resolve(__dirname, "capture.html")
       }
     }
   },

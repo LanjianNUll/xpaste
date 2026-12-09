@@ -44,6 +44,10 @@ extern "C" {
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     fn CGEventSourceCreate(state_id: u32) -> *mut c_void;
+    /// 只查询、不弹窗地判断是否已获得「屏幕录制」权限。
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    /// 主动申请「屏幕录制」权限：系统会弹出授权引导（首次申请时）。
+    fn CGRequestScreenCaptureAccess() -> bool;
     /// 取屏幕上窗口的信息（每个窗口一个字典），用于判断当前是哪个应用在前台。
     fn CGWindowListCopyWindowInfo(option: u32, relative_window: u32) -> *mut c_void;
 }
@@ -102,6 +106,32 @@ pub fn cursor_position() -> Option<(f64, f64)> {
 /// 是否拥有模拟按键所需的「辅助功能」权限。
 pub fn has_accessibility_permission() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// 是否已获得「屏幕录制」权限。没有它，`CGDisplayCreateImage` 只会返回空指针，
+/// 表现为"按了截图快捷键没反应"。
+///
+/// 用 `CGPreflightScreenCaptureAccess` 而不是直接去抓一张图试探：后者在无权限时
+/// 仍然会返回空指针，但同时也可能顺带弹出授权框，查询语义不干净。
+pub fn has_screen_recording_permission() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// 主动申请「屏幕录制」权限，返回申请后（此刻）的状态。
+///
+/// 首次调用时系统会弹出授权引导；用户点"不允许"之后系统不会再弹，
+/// 只能引导用户去系统设置里手动打开开关。
+pub fn request_screen_recording_permission() -> bool {
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+/// 直接跳到「系统设置 → 隐私与安全性 → 屏幕录制」。
+pub fn open_screen_recording_settings() -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        .status()
+        .map_err(|error| format!("打开系统设置失败：{error}"))?;
+    Ok(())
 }
 
 /// 取当前处在最前面的普通应用窗口的进程号。

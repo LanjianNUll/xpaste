@@ -21,6 +21,16 @@ export const isWindows = /Windows NT/i.test(userAgent);
  */
 export const defaultHotkey = isMacOS ? "Cmd+Shift+V" : isWindows ? "Win+V" : "Ctrl+Shift+V";
 
+/**
+ * 截图快捷键的平台默认值。
+ * 必须与 Rust 侧 `HotkeySpec::default_capture_for_platform` 保持一致。
+ */
+export const defaultCaptureHotkey = isMacOS
+  ? "Cmd+Shift+A"
+  : isWindows
+    ? "Alt+A"
+    : "Ctrl+Shift+A";
+
 /** 设置面板里提示用户可用的修饰键写法。 */
 export const modifierHint = isMacOS
   ? "Cmd（⌘）、Option、Control、Shift"

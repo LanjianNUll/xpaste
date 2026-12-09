@@ -19,6 +19,8 @@ const props = defineProps<{
   active: boolean;
   /** 当前生效的快捷键 */
   currentHotkey: string;
+  /** 当前生效的截图快捷键 */
+  currentCaptureHotkey: string;
   /** 开机自启是否开启 */
   autostart: boolean;
   /** Dock 图标是否可见（仅 macOS 有意义） */
@@ -27,6 +29,8 @@ const props = defineProps<{
   accessibilityGranted: boolean;
   /** 是否正在执行「一键修复」 */
   accessibilityRepairing: boolean;
+  /** 是否已获得「屏幕录制」权限（仅 macOS 有意义） */
+  screenRecordingGranted: boolean;
   /** 是否正在检查更新 */
   updateChecking: boolean;
   /** 更新状态描述文案 */
@@ -37,11 +41,14 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (event: "update:currentHotkey", value: string): void;
+  (event: "update:currentCaptureHotkey", value: string): void;
   (event: "update:autostart", value: boolean): void;
   (event: "update:dockVisible", value: boolean): void;
   (event: "request-accessibility"): void;
   (event: "repair-accessibility"): void;
   (event: "refresh-accessibility"): void;
+  (event: "request-screen-recording"): void;
+  (event: "refresh-screen-recording"): void;
   (event: "clear-data"): void;
   (event: "update-action"): void;
 }>();
@@ -58,6 +65,9 @@ const activeNav = ref<NavId>("appearance");
 
 /** 快捷键输入框的草稿值：用户输入时不立刻污染已保存的快捷键 */
 const hotkeyDraft = ref(props.currentHotkey);
+
+/** 截图快捷键的草稿值，行为与上面一致 */
+const captureHotkeyDraft = ref(props.currentCaptureHotkey);
 
 /** 弹窗打开时同步一次外部快捷键，保证输入框与实际生效值一致 */
 watch(
@@ -77,8 +87,14 @@ function handleHotkeyInput(value: string) {
   emit("update:currentHotkey", value);
 }
 
+function handleCaptureHotkeyInput(value: string) {
+  captureHotkeyDraft.value = value;
+  emit("update:currentCaptureHotkey", value);
+}
+
 function syncDraft() {
   hotkeyDraft.value = props.currentHotkey;
+  captureHotkeyDraft.value = props.currentCaptureHotkey;
 }
 </script>
 
@@ -120,6 +136,23 @@ function syncDraft() {
               :placeholder="hotkeyPlaceholder"
               style="width: 200px"
               @update:model-value="handleHotkeyInput"
+            />
+          </div>
+        </div>
+
+        <div class="settings-row">
+          <div class="settings-row-main">
+            <div class="settings-row-label">截图快捷键</div>
+            <div class="settings-row-desc">
+              当前 {{ currentCaptureHotkey }}。按下后冻结屏幕，拖拽选区，回车即复制到剪贴板并进入历史。
+            </div>
+          </div>
+          <div class="settings-row-control">
+            <el-input
+              :model-value="captureHotkeyDraft"
+              :placeholder="hotkeyPlaceholder"
+              style="width: 200px"
+              @update:model-value="handleCaptureHotkeyInput"
             />
           </div>
         </div>
@@ -187,6 +220,39 @@ function syncDraft() {
               @click="emit('repair-accessibility')"
             >
               一键修复
+            </el-button>
+          </div>
+        </div>
+
+        <!-- 屏幕录制权限：没有它，系统不允许读取屏幕内容，截图快捷键按了没反应 -->
+        <div v-if="isMacOS" class="settings-row">
+          <div class="settings-row-main">
+            <div class="settings-row-label">
+              截图权限
+              <el-tag
+                size="small"
+                :type="screenRecordingGranted ? 'success' : 'warning'"
+                effect="light"
+                style="margin-left: 8px; vertical-align: middle"
+              >
+                {{ screenRecordingGranted ? "已授权" : "未授权" }}
+              </el-tag>
+            </div>
+            <div class="settings-row-desc">
+              <template v-if="screenRecordingGranted">
+                已获得「屏幕录制」权限，截图快捷键可以正常使用
+              </template>
+              <template v-else>
+                未获得「屏幕录制」权限，按截图快捷键只会提示无法截图。授权后需要退出并重新打开 Xpaste 才会生效
+              </template>
+            </div>
+          </div>
+          <div class="settings-row-control">
+            <el-button v-if="screenRecordingGranted" plain @click="emit('refresh-screen-recording')">
+              重新检测
+            </el-button>
+            <el-button v-else type="primary" @click="emit('request-screen-recording')">
+              去授权
             </el-button>
           </div>
         </div>

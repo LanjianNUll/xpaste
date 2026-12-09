@@ -9,6 +9,11 @@ import {
   setClipboard,
   getHotkey,
   setHotkey,
+  getCaptureHotkey,
+  setCaptureHotkey,
+  hasScreenRecordingPermission,
+  requestScreenRecordingPermission,
+  openScreenRecordingSettings,
   isAutostartEnabled,
   setAutostart,
   isDockVisible,
@@ -30,7 +35,7 @@ import {
   showUpdateDialog,
   updateState
 } from "@/services/update";
-import { defaultHotkey } from "@/services/platform";
+import { defaultHotkey, defaultCaptureHotkey } from "@/services/platform";
 import HistoryManager from "@/components/HistoryManager.vue";
 import FavoritesView from "@/components/FavoritesView.vue";
 import LazyClipboardImage from "@/components/LazyClipboardImage.vue";
@@ -48,11 +53,16 @@ const activeDate = ref<DateRangeType>("today");
 const customDate = ref<Date>(new Date());
 const currentHotkey = ref(defaultHotkey);
 const newHotkey = ref("");
+/** 截图快捷键：与面板热键各自独立生效 */
+const currentCaptureHotkey = ref(defaultCaptureHotkey);
+const newCaptureHotkey = ref("");
 const autostart = ref(false);
 /** Dock 图标可见性（仅 macOS）：默认隐藏，与 Rust 侧的初始值保持一致 */
 const dockVisible = ref(true);
 /** 是否已获得「辅助功能」权限（仅 macOS 有意义）：没有它就无法模拟 ⌘V 自动粘贴 */
 const accessibilityGranted = ref(true);
+/** 是否已获得「屏幕录制」权限（仅 macOS 有意义）：没有它截图抓不到画面 */
+const screenRecordingGranted = ref(true);
 /** 是否正在执行「一键修复」，用于按钮 loading */
 const accessibilityRepairing = ref(false);
 const activeTab = ref("clipboard");
@@ -295,9 +305,11 @@ async function clearData() {
 async function selectTab(id: string) {
   if (id === "settings") {
     newHotkey.value = currentHotkey.value;
+    newCaptureHotkey.value = currentCaptureHotkey.value;
     autostart.value = await isAutostartEnabled();
     dockVisible.value = await isDockVisible();
     accessibilityGranted.value = await hasAccessibilityPermission();
+    screenRecordingGranted.value = await hasScreenRecordingPermission();
   }
   activeTab.value = id;
 
@@ -435,6 +447,7 @@ async function handleRefreshAccessibility() {
 
 /** 快捷键防抖句柄：输入过程中不反复调后端 */
 let hotkeyDebounce: number | null = null;
+let captureHotkeyDebounce: number | null = null;
 
 /**
  * 快捷键输入即时生效：停止输入 600ms 后写入，避免每敲一个字符就注册一次全局热键。
@@ -456,6 +469,58 @@ function handleHotkeyChange(value: string) {
       ElMessage.error("设置快捷键失败");
     }
   }, 600);
+}
+
+/**
+ * 截图快捷键输入即时生效：与面板热键同一套防抖逻辑，但两份配置各自独立。
+ */
+function handleCaptureHotkeyChange(value: string) {
+  newCaptureHotkey.value = value;
+  if (captureHotkeyDebounce != null) {
+    window.clearTimeout(captureHotkeyDebounce);
+  }
+  const next = value.trim();
+  if (!next || next === currentCaptureHotkey.value) return;
+  captureHotkeyDebounce = window.setTimeout(async () => {
+    try {
+      await setCaptureHotkey(next);
+      currentCaptureHotkey.value = next;
+      ElMessage.success(`截图快捷键已更新为 ${next}`);
+    } catch (err) {
+      newCaptureHotkey.value = currentCaptureHotkey.value;
+      ElMessage.error(typeof err === "string" ? err : "设置截图快捷键失败");
+    }
+  }, 600);
+}
+
+/**
+ * 申请「屏幕录制」权限。
+ *
+ * 与「辅助功能」不同：屏幕录制没有"旧记录失效"的问题，但授权后系统要求应用
+ * 重新启动才会真正放开，所以这里只负责把用户送到设置页并说明这一点。
+ */
+async function handleRequestScreenRecording() {
+  try {
+    const granted = await requestScreenRecordingPermission();
+    screenRecordingGranted.value = granted;
+    if (granted) {
+      ElMessage.success("已获得屏幕录制权限");
+      return;
+    }
+    await openScreenRecordingSettings();
+    ElMessage.info("请在系统设置里打开 Xpaste 的开关，然后完全退出并重新打开 Xpaste");
+  } catch {
+    ElMessage.error("打开屏幕录制设置失败");
+  }
+}
+
+async function handleRefreshScreenRecording() {
+  screenRecordingGranted.value = await hasScreenRecordingPermission();
+  if (screenRecordingGranted.value) {
+    ElMessage.success("屏幕录制权限正常");
+  } else {
+    ElMessage.warning("仍未获得屏幕录制权限，授权后需要重启 Xpaste 才会生效");
+  }
 }
 
 async function clearDataInSettings() {
@@ -538,6 +603,7 @@ onMounted(async () => {
 
   // 加载当前快捷键
   currentHotkey.value = await getHotkey();
+  currentCaptureHotkey.value = await getCaptureHotkey();
   // 加载自启动状态
   autostart.value = await isAutostartEnabled();
 
@@ -558,6 +624,9 @@ onBeforeUnmount(() => {
   stopSync();
   if (hotkeyDebounce != null) {
     window.clearTimeout(hotkeyDebounce);
+  }
+  if (captureHotkeyDebounce != null) {
+    window.clearTimeout(captureHotkeyDebounce);
   }
   if (unlistenHandle.value) {
     unlistenHandle.value();
@@ -721,19 +790,24 @@ watch(customDate, () => {
         <SettingsShell
           :active="activeTab === 'settings'"
           :current-hotkey="newHotkey"
+          :current-capture-hotkey="newCaptureHotkey"
           :autostart="autostart"
           :dock-visible="dockVisible"
           :accessibility-granted="accessibilityGranted"
           :accessibility-repairing="accessibilityRepairing"
+          :screen-recording-granted="screenRecordingGranted"
           :update-checking="updateChecking"
           :update-status-text="updateStatusText"
           :update-action-text="updateState.phase === 'ready' ? '重启并安装' : '检查更新'"
           @update:current-hotkey="handleHotkeyChange"
+          @update:current-capture-hotkey="handleCaptureHotkeyChange"
           @update:autostart="handleAutostartChange"
           @update:dock-visible="handleDockVisibleChange"
           @request-accessibility="handleRequestAccessibility"
           @repair-accessibility="handleRepairAccessibility"
           @refresh-accessibility="handleRefreshAccessibility"
+          @request-screen-recording="handleRequestScreenRecording"
+          @refresh-screen-recording="handleRefreshScreenRecording"
           @clear-data="clearDataInSettings"
           @update-action="handleUpdateAction"
         />

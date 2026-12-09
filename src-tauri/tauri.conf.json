@@ -52,6 +52,22 @@
         "minimizable": false,
         "maximizable": false,
         "center": false
+      },
+      {
+        "label": "capture",
+        "title": "Xpaste 截图",
+        "url": "capture.html",
+        "width": 800,
+        "height": 600,
+        "visible": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "minimizable": false,
+        "maximizable": false,
+        "center": false,
+        "shadow": false
       }
     ],
     "security": {
