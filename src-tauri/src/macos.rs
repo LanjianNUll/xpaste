@@ -127,11 +127,34 @@ pub fn request_screen_recording_permission() -> bool {
 
 /// 直接跳到「系统设置 → 隐私与安全性 → 屏幕录制」。
 pub fn open_screen_recording_settings() -> Result<(), String> {
-    std::process::Command::new("open")
+    let status = std::process::Command::new("open")
         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
         .status()
         .map_err(|error| format!("打开系统设置失败：{error}"))?;
+    if !status.success() {
+        return Err(format!("打开系统设置失败（退出码 {:?}）", status.code()));
+    }
     Ok(())
+}
+
+/// 读取 NSPasteboard.generalPasteboard.changeCount（廉价整数，用于判断剪贴板是否变化）。
+pub fn pasteboard_change_count() -> Option<isize> {
+    unsafe {
+        let cls = class_named("NSPasteboard");
+        if cls.is_null() {
+            return None;
+        }
+        let send: MsgSend = objc_msgSend;
+        let get_pb: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(send);
+        let get_count: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+            std::mem::transmute(send);
+        let pb = get_pb(cls, selector("generalPasteboard"));
+        if pb.is_null() {
+            return None;
+        }
+        Some(get_count(pb, selector("changeCount")))
+    }
 }
 
 /// 取当前处在最前面的普通应用窗口的进程号。
@@ -139,6 +162,7 @@ pub fn open_screen_recording_settings() -> Result<(), String> {
 /// 用途是判断"焦点有没有真的交还出去"：面板隐藏后如果这个值仍然是自己的 pid，
 /// 说明系统还没把目标应用切回前台，此时合成的 ⌘V 会落空。不是用
 /// `NSWorkspace.frontmostApplication`，是为了不引入 Objective-C 绑定。
+#[allow(dead_code)]
 pub fn frontmost_window_owner_pid() -> Option<i32> {
     unsafe {
         let info = CGWindowListCopyWindowInfo(
@@ -151,6 +175,16 @@ pub fn frontmost_window_owner_pid() -> Option<i32> {
 
         let layer_key = cf_string("kCGWindowLayer");
         let pid_key = cf_string("kCGWindowOwnerPID");
+        if layer_key.is_null() || pid_key.is_null() {
+            if !layer_key.is_null() {
+                CFRelease(layer_key);
+            }
+            if !pid_key.is_null() {
+                CFRelease(pid_key);
+            }
+            CFRelease(info);
+            return None;
+        }
         let mut frontmost = None;
 
         for index in 0..CFArrayGetCount(info) {
@@ -299,10 +333,13 @@ pub fn signing_diagnostics(bundle: &std::path::Path) -> String {
 /// 用 `open` 打开 URL 而不是自己拼 NSWorkspace：URL scheme 由系统解析，
 /// 即使将来面板层级调整也由系统负责重定向，应用内不需要跟着改。
 pub fn open_accessibility_settings() -> Result<(), String> {
-    std::process::Command::new("open")
+    let status = std::process::Command::new("open")
         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         .status()
         .map_err(|error| format!("打开系统设置失败：{error}"))?;
+    if !status.success() {
+        return Err(format!("打开系统设置失败（退出码 {:?}）", status.code()));
+    }
     Ok(())
 }
 
@@ -395,12 +432,27 @@ extern "C" fn can_become_key_window(_this: *mut c_void, _cmd: *mut c_void) -> i8
 /// 为什么不能改 `NSPanel` 本身：那是全局类，会影响同进程内所有面板。
 fn popup_panel_class() -> Result<*mut c_void, String> {
     static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static INIT_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
     if let Some(class) = CLASS.get() {
         return Ok(*class as *mut c_void);
     }
 
+    let _guard = INIT_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .map_err(|_| "初始化面板类锁异常".to_string())?;
+    if let Some(class) = CLASS.get() {
+        return Ok(*class as *mut c_void);
+    }
+
     unsafe {
+        let existing = class_named("XpastePopupPanel");
+        if !existing.is_null() {
+            let _ = CLASS.set(existing as usize);
+            return Ok(existing);
+        }
+
         let superclass = class_named("NSPanel");
         if superclass.is_null() {
             return Err("取不到 NSPanel 类".to_string());
@@ -415,7 +467,13 @@ fn popup_panel_class() -> Result<*mut c_void, String> {
             return Err("创建面板类失败".to_string());
         }
 
-        let types = CString::new("c@:").map_err(|error| error.to_string())?;
+        // Apple Silicon (aarch64) Objective-C BOOL 为 _Bool ("B@:")，x86_64 为 signed char ("c@:")
+        let encoding = if cfg!(target_arch = "aarch64") {
+            "B@:"
+        } else {
+            "c@:"
+        };
+        let types = CString::new(encoding).map_err(|error| error.to_string())?;
         let imp: *const c_void =
             can_become_key_window as extern "C" fn(*mut c_void, *mut c_void) -> i8 as *const c_void;
         class_addMethod(
@@ -426,9 +484,8 @@ fn popup_panel_class() -> Result<*mut c_void, String> {
         );
         objc_registerClassPair(class);
 
-        // 并发调用时可能有一个线程先注册成功，另一个拿到 null；用第一个为准。
         let _ = CLASS.set(class as usize);
-        Ok(CLASS.get().map_or(class, |stored| *stored as *mut c_void))
+        Ok(class)
     }
 }
 

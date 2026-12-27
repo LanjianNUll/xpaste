@@ -3,8 +3,8 @@ use std::fs::OpenOptions;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arboard::Clipboard;
 use tauri::{AppHandle, Emitter};
@@ -20,13 +20,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, RemoveClipboardFormatListener,
+    AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, RegisterClassW,
     TranslateMessage, HWND_MESSAGE, MSG, WM_CLIPBOARDUPDATE, WNDCLASSW,
 };
 
@@ -41,23 +41,95 @@ struct CapturedItem {
     hash: u64,
 }
 
+/// 短暂抑制 Xpaste 自身写剪贴板导致的回环重录（例如粘贴多文件/HTML/图片或复制同步码）。
+struct SelfWriteSuppression {
+    /// 抑制精确哈希（普通自粘贴），2 秒内命中即跳过重录
+    expected_hash: Option<u64>,
+    /// 抑制任意下一次捕获（复制敏感同步码），2 秒内命中一次即消耗
+    suppress_next_secret: bool,
+    expires_at: Instant,
+}
+
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static SELF_WRITE: OnceLock<Mutex<Option<SelfWriteSuppression>>> = OnceLock::new();
+
+/// 日志单文件上限 2 MB，超过自动轮转为 `.log.old`，避免长期运行无限膨胀。
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+/// 原始 RGBA 上限提升到 64 MB（兼容 4K 33MB / MacBook Pro Retina 24MB 截图）；
+/// 入库前会等比压到最长边 3840px 并编码为 PNG。
+const MAX_RAW_IMAGE_SIZE: usize = 64 * 1024 * 1024;
+const MAX_STORED_IMAGE_DIMENSION: u32 = 3840;
 
 pub fn init_logger(path: PathBuf) {
     let _ = LOG_PATH.set(path.clone());
     log_line(&format!("logger initialized: {}", path.display()));
 }
 
+/// 标记 Xpaste 刚刚向系统剪贴板写入了某段文本，短时间内忽略监听器回环捕获。
+pub fn suppress_self_write_text(text: &str) {
+    let hash = hash_text(text);
+    set_suppression(SelfWriteSuppression {
+        expected_hash: Some(hash),
+        suppress_next_secret: false,
+        expires_at: Instant::now() + Duration::from_secs(2),
+    });
+}
+
+/// 标记 Xpaste 刚刚向系统剪贴板写入了图片，短时间内忽略监听器回环捕获。
+pub fn suppress_self_write_image(bytes: &[u8], width: usize, height: usize) {
+    let hash = hash_image(bytes, width, height);
+    set_suppression(SelfWriteSuppression {
+        expected_hash: Some(hash),
+        suppress_next_secret: false,
+        expires_at: Instant::now() + Duration::from_secs(2),
+    });
+}
+
+/// 抑制下一次敏感复制（例如复制多设备同步码），避免私密口令落入历史库并被同步出去。
+pub fn suppress_next_secret_copy() {
+    set_suppression(SelfWriteSuppression {
+        expected_hash: None,
+        suppress_next_secret: true,
+        expires_at: Instant::now() + Duration::from_secs(3),
+    });
+}
+
+fn set_suppression(entry: SelfWriteSuppression) {
+    let slot = SELF_WRITE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(entry);
+    }
+}
+
+fn should_suppress(hash: u64) -> bool {
+    let Some(slot) = SELF_WRITE.get() else {
+        return false;
+    };
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    let Some(entry) = guard.as_ref() else {
+        return false;
+    };
+    if Instant::now() > entry.expires_at {
+        *guard = None;
+        return false;
+    }
+    if entry.suppress_next_secret || entry.expected_hash == Some(hash) {
+        *guard = None;
+        return true;
+    }
+    false
+}
+
 pub fn start_watcher(app_handle: AppHandle, sdk: ClipboardSdk) {
     #[cfg(target_os = "windows")]
     {
         log_line("clipboard: starting Windows listener thread");
-        eprintln!("clipboard: starting Windows listener thread");
         std::thread::spawn(move || {
             let handle = app_handle.clone();
             if let Err(err) = run_clipboard_listener(handle.clone(), sdk.clone()) {
                 log_line(&format!("clipboard listener failed: {err}"));
-                eprintln!("clipboard listener failed: {err}");
                 start_polling_windows(handle, sdk);
             }
         });
@@ -72,17 +144,20 @@ pub fn start_watcher(app_handle: AppHandle, sdk: ClipboardSdk) {
 #[cfg(target_os = "windows")]
 fn start_polling_windows(app_handle: AppHandle, sdk: ClipboardSdk) {
     std::thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = ComGuard::init();
         log_line("clipboard: fallback polling started");
-        eprintln!("clipboard: fallback polling started");
+        let mut last_seq = unsafe { GetClipboardSequenceNumber() };
         let mut last_hash: Option<u64> = None;
         loop {
-            if let Some(captured) = capture_clipboard_with_retry() {
+            std::thread::sleep(Duration::from_millis(500));
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            if seq == last_seq {
+                continue;
+            }
+            last_seq = seq;
+            if let Some(captured) = capture_clipboard_with_retry(last_hash) {
                 handle_captured(&mut last_hash, &app_handle, &sdk, captured, true);
             }
-            std::thread::sleep(Duration::from_millis(500));
         }
     });
 }
@@ -91,11 +166,33 @@ fn start_polling_windows(app_handle: AppHandle, sdk: ClipboardSdk) {
 fn start_polling_async(app_handle: AppHandle, sdk: ClipboardSdk) {
     tauri::async_runtime::spawn(async move {
         let mut last_hash: Option<u64> = None;
+        #[cfg(target_os = "macos")]
+        let mut last_change_count = crate::macos::pasteboard_change_count();
+
         loop {
-            if let Some(captured) = capture_clipboard() {
+            sleep(Duration::from_millis(500)).await;
+
+            // macOS 先读一次廉价的 NSPasteboard.changeCount 整数；未变化时完全不读图也不编码，
+            // 避免剪贴板停着一张截图时每 0.5 秒重复压一遍 PNG 烧爆 CPU。
+            #[cfg(target_os = "macos")]
+            {
+                let current = crate::macos::pasteboard_change_count();
+                if current.is_some() && current == last_change_count {
+                    continue;
+                }
+                last_change_count = current;
+            }
+
+            let prev_hash = last_hash;
+            // 把剪贴板读取与 PNG 编码移到阻塞线程池，避免拖垮 Tokio worker
+            let captured =
+                tokio::task::spawn_blocking(move || capture_clipboard(prev_hash))
+                    .await
+                    .ok()
+                    .flatten();
+            if let Some(captured) = captured {
                 handle_captured(&mut last_hash, &app_handle, &sdk, captured, true);
             }
-            sleep(Duration::from_millis(500)).await;
         }
     });
 }
@@ -107,11 +204,15 @@ fn handle_captured(
     captured: CapturedItem,
     skip_unchanged: bool,
 ) {
+    if should_suppress(captured.hash) {
+        *last_hash = Some(captured.hash);
+        log_line("clipboard: suppressed self-write capture");
+        return;
+    }
     if skip_unchanged && *last_hash == Some(captured.hash) {
         return;
     }
     *last_hash = Some(captured.hash);
-    // 内容没变时上面的判断会直接返回，所以这里不会随轮询频率刷屏。
     log_line(&format!(
         "clipboard: captured item hash={} format={} category={}",
         captured.hash, captured.item.format, captured.item.category
@@ -123,76 +224,100 @@ fn handle_captured(
             Ok(false) => log_line("clipboard: duplicate content, copy count incremented"),
             Err(err) => {
                 log_line(&format!("failed to insert clipboard item: {err}"));
-                eprintln!("failed to insert clipboard item: {err}");
                 return;
             }
             Ok(true) => log_line("clipboard: new content inserted"),
         }
-        match handle.emit("clipboard://updated", ()) {
-            Ok(_) => log_line("clipboard: event emitted"),
-            Err(err) => log_line(&format!("clipboard: event emit failed: {err}")),
+        if let Err(err) = handle.emit("clipboard://updated", ()) {
+            log_line(&format!("clipboard: event emit failed: {err}"));
         }
     });
 }
 
-const MAX_IMAGE_SIZE: usize = 20 * 1024 * 1024;
-
-/// Windows 文件/文件夹复制使用的剪贴板格式（CF_HDROP）。
 #[cfg(target_os = "windows")]
 const CF_HDROP: u32 = 15;
 
-/// 读取剪贴板里的文件/文件夹路径列表（CF_HDROP）。
-/// 在资源管理器里复制文件、文件夹时，系统写入的是 HDROP 而不是文本，
-/// 因此必须显式读取该格式，才能把"复制了什么文件"记录进历史。
+/// RAII 封装 OpenClipboard / CloseClipboard：只有打开成功时才关闭，
+/// 避免打开失败时误关同进程其它线程正在使用的剪贴板句柄。
 #[cfg(target_os = "windows")]
-fn read_clipboard_file_paths() -> Option<Vec<String>> {
-    use std::ptr;
+struct ClipboardGuard;
 
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    };
-    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+#[cfg(target_os = "windows")]
+impl ClipboardGuard {
+    fn open() -> Option<Self> {
+        use windows::Win32::System::DataExchange::OpenClipboard;
+        unsafe { OpenClipboard(HWND(std::ptr::null_mut())).ok().map(|_| Self) }
+    }
+}
 
-    // 剪贴板必须成对开关，读取结果先算完再统一关闭。
-    let paths = unsafe {
-        if OpenClipboard(HWND(ptr::null_mut())).is_err() {
-            None
-        } else if IsClipboardFormatAvailable(CF_HDROP).is_err() {
-            None
-        } else {
-            match GetClipboardData(CF_HDROP) {
-                Ok(handle) => {
-                    let drop = HDROP(handle.0);
-                    let count = DragQueryFileW(drop, u32::MAX, None);
-                    let mut result = Vec::with_capacity(count as usize);
-                    for index in 0..count {
-                        let required = DragQueryFileW(drop, index, None) as usize;
-                        if required == 0 {
-                            continue;
-                        }
-                        let mut buffer = vec![0u16; required + 1];
-                        let copied = DragQueryFileW(drop, index, Some(&mut buffer[..])) as usize;
-                        if copied == 0 {
-                            continue;
-                        }
-                        result.push(String::from_utf16_lossy(&buffer[..copied]));
-                    }
-                    Some(result)
-                }
-                Err(err) => {
-                    log_line(&format!("clipboard: GetClipboardData(CF_HDROP) failed: {err}"));
-                    None
-                }
+#[cfg(target_os = "windows")]
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::DataExchange::CloseClipboard;
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct ComGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl ComGuard {
+    fn init() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        Self(ok)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
             }
         }
-    };
-
-    unsafe {
-        let _ = CloseClipboard();
     }
+}
 
-    paths
+/// 读取剪贴板里的文件/文件夹路径列表（CF_HDROP）。
+#[cfg(target_os = "windows")]
+fn read_clipboard_file_paths() -> Option<Vec<String>> {
+    use windows::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    let _guard = ClipboardGuard::open()?;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+            return None;
+        }
+        match GetClipboardData(CF_HDROP) {
+            Ok(handle) => {
+                let drop = HDROP(handle.0);
+                let count = DragQueryFileW(drop, u32::MAX, None);
+                let mut result = Vec::with_capacity(count as usize);
+                for index in 0..count {
+                    let required = DragQueryFileW(drop, index, None) as usize;
+                    if required == 0 {
+                        continue;
+                    }
+                    let mut buffer = vec![0u16; required + 1];
+                    let copied = DragQueryFileW(drop, index, Some(&mut buffer[..])) as usize;
+                    if copied == 0 {
+                        continue;
+                    }
+                    result.push(String::from_utf16_lossy(&buffer[..copied]));
+                }
+                Some(result)
+            }
+            Err(err) => {
+                log_line(&format!("clipboard: GetClipboardData(CF_HDROP) failed: {err}"));
+                None
+            }
+        }
+    }
 }
 
 /// 把文件/文件夹路径封装成一条历史记录：粘贴时写回的就是完整路径。
@@ -206,10 +331,16 @@ fn build_file_capture(paths: Vec<String>) -> Option<CapturedItem> {
         return None;
     }
 
-    // 全部是目录时按"文件夹"归类，便于界面区分文件与文件夹。
-    let is_folder = normalized.iter().all(|path| Path::new(path).is_dir());
-    // 多选时把每个路径各占一行，粘贴出来就是一组完整路径。
-    let joined = normalized.join("\r\n");
+    // 跳过 UNC 路径的 is_dir()，防止触发远程 SMB 阻塞
+    let is_folder = normalized
+        .iter()
+        .all(|path| !classify::is_unc_path(path) && Path::new(path).is_dir());
+    let sep = if cfg!(target_os = "windows") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let joined = normalized.join(sep);
     let hash = hash_text(&joined);
 
     let item = NewClipboardItem {
@@ -227,9 +358,8 @@ fn build_file_capture(paths: Vec<String>) -> Option<CapturedItem> {
     Some(CapturedItem { item, hash })
 }
 
-fn capture_clipboard() -> Option<CapturedItem> {
-    // Windows 下优先识别文件/文件夹复制：HDROP 才是权威来源，
-    // 文本只是部分程序顺带写入的兼容格式。
+fn capture_clipboard(skip_if_hash: Option<u64>) -> Option<CapturedItem> {
+    // Windows 下优先识别文件/文件夹复制（CF_HDROP）
     #[cfg(target_os = "windows")]
     if let Some(paths) = read_clipboard_file_paths() {
         if let Some(captured) = build_file_capture(paths) {
@@ -241,14 +371,28 @@ fn capture_clipboard() -> Option<CapturedItem> {
         Ok(clipboard) => clipboard,
         Err(err) => {
             log_line(&format!("clipboard init failed: {err}"));
-            eprintln!("clipboard init failed: {err}");
             return None;
         }
     };
 
+    // macOS 访达复制文件时同时写入 public.file-url 与纯文本文件名，
+    // 必须优先于 get_text() 检查 file_list()，否则只能录到文件名而丢路径。
+    #[cfg(target_os = "macos")]
+    if let Ok(paths) = clipboard.get().file_list() {
+        if !paths.is_empty() {
+            let paths: Vec<String> = paths
+                .into_iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            if let Some(captured) = build_file_capture(paths) {
+                return Some(captured);
+            }
+        }
+    }
+
     if let Ok(image) = clipboard.get_image() {
         let bytes = image.bytes.into_owned();
-        if bytes.len() > MAX_IMAGE_SIZE {
+        if bytes.len() > MAX_RAW_IMAGE_SIZE {
             log_line(&format!(
                 "clipboard: image too large ({} bytes), skipping",
                 bytes.len()
@@ -256,10 +400,15 @@ fn capture_clipboard() -> Option<CapturedItem> {
             return None;
         }
         let hash = hash_image(&bytes, image.width, image.height);
-        // 剪贴板给的是 RGBA 原始字节，直接入库一张截图就要十几 MB；
-        // 先压成 PNG 再存，体积通常能降到 1/5～1/20（无画质损失）。
+        // 在昂贵的 PNG 编码之前先做去重检查
+        if skip_if_hash == Some(hash) {
+            return None;
+        }
+        let max_dim = (image.width > MAX_STORED_IMAGE_DIMENSION as usize
+            || image.height > MAX_STORED_IMAGE_DIMENSION as usize)
+            .then_some(MAX_STORED_IMAGE_DIMENSION);
         let Some((png, width, height)) =
-            encode_png_data(bytes, image.width as i64, image.height as i64, None)
+            encode_png_data(bytes, image.width as i64, image.height as i64, max_dim)
         else {
             log_line("clipboard: image encode failed, skipping");
             return None;
@@ -284,12 +433,16 @@ fn capture_clipboard() -> Option<CapturedItem> {
         if trimmed.is_empty() {
             return None;
         }
+        // 保留原始缩进与换行（不破坏复制的 Python/YAML 代码），仅用 trimmed 做分类识别
+        let hash = hash_text(&text);
+        if skip_if_hash == Some(hash) {
+            return None;
+        }
         let classification = classify::classify_text(trimmed);
-        let hash = hash_text(trimmed);
         let item = NewClipboardItem {
             format: classification.format,
             category: classification.category,
-            text: Some(trimmed.to_string()),
+            text: Some(text),
             html: None,
             file_path: classification.file_path,
             color: classification.color,
@@ -301,27 +454,13 @@ fn capture_clipboard() -> Option<CapturedItem> {
         return Some(CapturedItem { item, hash });
     }
 
-    // macOS 上从访达复制的文件/文件夹只写 public.file-url，不带纯文本表示，
-    // 所以放在最后兜底：既不影响文本/图片这些高频路径的性能，
-    // 又不会让"复制了一个文件"这件事在历史里彻底消失。
-    #[cfg(target_os = "macos")]
-    if let Ok(paths) = clipboard.get().file_list() {
-        let paths: Vec<String> = paths
-            .into_iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
-        if let Some(captured) = build_file_capture(paths) {
-            return Some(captured);
-        }
-    }
-
     None
 }
 
 #[cfg(target_os = "windows")]
-fn capture_clipboard_with_retry() -> Option<CapturedItem> {
+fn capture_clipboard_with_retry(skip_if_hash: Option<u64>) -> Option<CapturedItem> {
     for attempt in 0..5 {
-        if let Some(captured) = capture_clipboard() {
+        if let Some(captured) = capture_clipboard(skip_if_hash) {
             return Some(captured);
         }
         if attempt < 4 {
@@ -354,9 +493,7 @@ fn hash_image(bytes: &[u8], width: usize, height: usize) -> u64 {
 
 #[cfg(target_os = "windows")]
 fn run_clipboard_listener(app_handle: AppHandle, sdk: ClipboardSdk) -> windows::core::Result<()> {
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-    }
+    let _com = ComGuard::init();
     log_line("clipboard: listener thread initialized");
 
     let class_name = w!("PasteAppClipboardListener");
@@ -389,8 +526,11 @@ fn run_clipboard_listener(app_handle: AppHandle, sdk: ClipboardSdk) -> windows::
     };
     log_line("clipboard: message-only window created");
 
-    unsafe {
-        AddClipboardFormatListener(hwnd)?;
+    if let Err(err) = unsafe { AddClipboardFormatListener(hwnd) } {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return Err(err);
     }
     log_line("clipboard: AddClipboardFormatListener ok");
 
@@ -398,20 +538,15 @@ fn run_clipboard_listener(app_handle: AppHandle, sdk: ClipboardSdk) -> windows::
     let mut last_hash: Option<u64> = None;
     loop {
         let result = unsafe { GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0) };
-        if result.0 == 0 {
-            break;
-        }
-        if result.0 == -1 {
+        if result.0 <= 0 {
             break;
         }
         if msg.message == WM_CLIPBOARDUPDATE {
             log_line("clipboard: WM_CLIPBOARDUPDATE received");
-            let captured = capture_clipboard_with_retry();
-            if let Some(captured) = captured {
+            if let Some(captured) = capture_clipboard_with_retry(None) {
                 handle_captured(&mut last_hash, &app_handle, &sdk, captured, false);
             } else {
                 log_line("clipboard update received but no data captured");
-                eprintln!("clipboard update received but no data captured");
             }
         }
         unsafe {
@@ -422,7 +557,7 @@ fn run_clipboard_listener(app_handle: AppHandle, sdk: ClipboardSdk) -> windows::
 
     unsafe {
         let _ = RemoveClipboardFormatListener(hwnd);
-        CoUninitialize();
+        let _ = DestroyWindow(hwnd);
     }
     log_line("clipboard: listener thread exiting");
 
@@ -441,6 +576,13 @@ unsafe extern "system" fn window_proc(
 
 pub(crate) fn log_line(message: &str) {
     if let Some(path) = LOG_PATH.get() {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > MAX_LOG_BYTES {
+                let old_path = path.with_extension("log.old");
+                let _ = std::fs::remove_file(&old_path);
+                let _ = std::fs::rename(path, &old_path);
+            }
+        }
         let line = format!("{} {}\n", now_ms(), message);
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = file.write_all(line.as_bytes());

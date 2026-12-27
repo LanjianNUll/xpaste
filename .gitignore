@@ -1,11 +1,11 @@
 ﻿node_modules/
 dist/
 src-tauri/target/
+release-portable/
 *.log
 .DS_Store
 .workbuddy-ai/
 .oortcodex/
-.gitignore
 /.workbuddy
 
 # 本机构建配置：中继地址可能带 sharecode，不入库

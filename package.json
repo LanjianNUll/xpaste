@@ -1,11 +1,13 @@
 {
   "name": "xpaste",
   "private": true,
-  "version": "2.5.4",
+  "version": "2.5.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "node --test scripts/test-frontend.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "version:bump": "node scripts/bump-version.mjs",
@@ -19,14 +21,13 @@
     "@tauri-apps/plugin-shell": "2.5.0",
     "@tauri-apps/plugin-updater": "^2.13.3",
     "element-plus": "^2.8.4",
-    "highlight.js": "^11.11.1",
     "vue": "^3.5.13"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.2",
     "@vitejs/plugin-vue": "^5.2.1",
-    "sass": "^1.77.8",
     "typescript": "^5.7.3",
-    "vite": "^5.4.12"
+    "vite": "^5.4.12",
+    "vue-tsc": "^2.2.8"
   }
 }

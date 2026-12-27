@@ -11,7 +11,7 @@
         type="button"
         class="editor-bar-btn"
         :class="{ 'is-active': sidebarOpen }"
-        :title="sidebarOpen ? '收起历史记录（⌘\\）' : '展开历史记录，挑素材插入（⌘\\）'"
+        :title="sidebarOpen ? `收起历史记录（${modKey}\\）` : `展开历史记录，挑素材插入（${modKey}\\）`"
         @click="toggleSidebar"
       >
         <el-icon :size="13"><Clock /></el-icon>
@@ -58,7 +58,7 @@
           >
             {{ clearing ? "确认清空" : "清空" }}
           </button>
-          <span class="editor-hint" title="⌘↵ 粘贴到当前应用 · Esc 关闭编辑器">⌘↵ 粘贴</span>
+          <span class="editor-hint" :title="`${modKey}${enterKey} 粘贴到当前应用 · Esc 关闭编辑器`">{{ modKey }}{{ enterKey }} 粘贴</span>
         </div>
       </div>
 
@@ -92,6 +92,7 @@
             role="button"
             tabindex="0"
             :title="itemPreview(item)"
+            @mousedown.prevent
             @click="pickSidebarItem(item)"
             @keydown.enter.prevent="pickSidebarItem(item)"
             @keydown.space.prevent="pickSidebarItem(item)"
@@ -125,13 +126,18 @@ import {
   copyText,
   fetchHistory,
   getItemText,
+  hidePopup,
+  isOwnWindowFrontmost,
   pasteText,
   saveClipboardText,
   setEditorSidebar,
+  subscribeClipboardUpdates,
   subscribeEditorInsert,
   subscribeEditorOpened,
   subscribeEditorSeed
 } from "@/services/api";
+import { enterKey, modKey } from "@/services/platform";
+import { formatSmartTime, itemTypeLabel } from "@/utils/clipboardFormat";
 
 /** 与快捷面板共用同一个草稿：两个窗口来回切时内容不会断 */
 const DRAFT_KEY = "xpaste.composeDraft";
@@ -152,19 +158,22 @@ interface SavedSegment {
   merged?: boolean;
 }
 
-const placeholder =
-  "点左侧面板或右侧历史里的任一条，内容会插到光标这里；也可以直接写。⌘↵ 粘贴到当前应用。";
+const placeholder = `点左侧面板或右侧历史里的任一条，内容会插到光标这里；也可以直接写。${modKey}${enterKey} 粘贴到当前应用。`;
 
 const draft = ref("");
 const pasting = ref(false);
-/** 编辑区有没有内容：contenteditable 没有 v-model，占位符要自己控制 */
 const hasContent = ref(false);
-/** 是否还有未合并的高亮片段：有才显示图例，避免日常输入时占一行 */
 const hasChips = ref(false);
 const editorRef = ref<HTMLDivElement | null>(null);
 let unlistenInsert: (() => void) | null = null;
 let unlistenOpened: (() => void) | null = null;
 let unlistenSeed: (() => void) | null = null;
+let unlistenClipboard: (() => void) | null = null;
+/** 缓存编辑区内最后一次合法选区，避免焦点短暂切走后丢失光标位置 */
+let savedRange: Range | null = null;
+let persistTimer: number | null = null;
+let blurToken = 0;
+let justSeededText: string | null = null;
 
 const sidebarOpen = ref(false);
 const sidebarKeyword = ref("");
@@ -175,25 +184,8 @@ const pickedId = ref(-1);
 let sidebarTimer: number | null = null;
 let sidebarRequestId = 0;
 
-/** 清空草稿要按两下：这个窗口里弹确认框太重，误触一次就丢一屏文字更糟 */
 const clearing = ref(false);
 let clearTimer: number | null = null;
-
-const categoryLabel: Record<ClipboardItem["category"], string> = {
-  link: "链接",
-  image: "图片",
-  text: "文本",
-  file: "文件",
-  folder: "文件夹"
-};
-
-const formatLabel: Record<ClipboardItem["format"], string> = {
-  text: "文本",
-  image: "图片",
-  html: "HTML",
-  file: "文件",
-  color: "颜色"
-};
 
 /** 把编辑区的 DOM 拆成可持久化的段落：文字一段、每个高亮片段一段。 */
 function serializeEditor(): SavedSegment[] {
@@ -224,13 +216,25 @@ function serializeEditor(): SavedSegment[] {
   return segments;
 }
 
-function persistDraft() {
+function flushPersistDraft() {
+  if (persistTimer != null) {
+    window.clearTimeout(persistTimer);
+    persistTimer = null;
+  }
   try {
     window.localStorage.setItem(DRAFT_KEY, draft.value);
     window.localStorage.setItem(SEGMENTS_KEY, JSON.stringify(serializeEditor()));
   } catch {
     // 存不下不影响当前这次编辑
   }
+}
+
+function schedulePersistDraft() {
+  if (persistTimer != null) window.clearTimeout(persistTimer);
+  persistTimer = window.setTimeout(() => {
+    persistTimer = null;
+    flushPersistDraft();
+  }, 250);
 }
 
 function loadDraft() {
@@ -287,14 +291,18 @@ function renderEditor() {
   syncFromEditor();
 }
 
-/** 编辑器 → 数据：更新纯文本、空状态、图例显示，并持久化。 */
-function syncFromEditor() {
+/** 编辑器 → 数据：更新纯文本、空状态、图例显示，并防抖持久化。 */
+function syncFromEditor(immediate = false) {
   const editor = editorRef.value;
   if (!editor) return;
   draft.value = editor.textContent ?? "";
   hasContent.value = draft.value.length > 0;
   hasChips.value = editor.querySelector(".editor-chip:not(.is-merged)") != null;
-  persistDraft();
+  if (immediate) {
+    flushPersistDraft();
+  } else {
+    schedulePersistDraft();
+  }
 }
 
 /** 内容被改动过的片段立即去掉底色，和后面的普通文字"合"在一起。 */
@@ -320,7 +328,19 @@ function handleInput() {
   }
 }
 
-/** 当前光标范围；光标不在编辑区（比如刚点了侧栏）时落到末尾。 */
+function handleSelectionChange() {
+  const editor = editorRef.value;
+  if (!editor) return;
+  const selection = window.getSelection();
+  if (selection && selection.rangeCount > 0) {
+    const range = selection.getRangeAt(0);
+    if (editor.contains(range.commonAncestorContainer)) {
+      savedRange = range.cloneRange();
+    }
+  }
+}
+
+/** 当前光标范围：优先实时选区，其次缓存的编辑区光标，最后落到末尾。 */
 function currentRange(): Range | null {
   const editor = editorRef.value;
   if (!editor) return null;
@@ -329,18 +349,40 @@ function currentRange(): Range | null {
     const range = selection.getRangeAt(0);
     if (editor.contains(range.commonAncestorContainer)) return range;
   }
+  if (savedRange && editor.contains(savedRange.commonAncestorContainer)) {
+    return savedRange.cloneRange();
+  }
   const range = document.createRange();
   range.selectNodeContents(editor);
   range.collapse(false);
   return range;
 }
 
+/** 如果选区落在已有 chip 内部，把插入点移出到该 chip 之后，防止嵌套 chip 破坏序列化。 */
+function escapeChipAncestor(range: Range, editor: HTMLElement): Range {
+  const container =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.startContainer as HTMLElement)
+      : range.startContainer.parentElement;
+  const ancestorChip = container?.closest(".editor-chip");
+  if (ancestorChip && editor.contains(ancestorChip)) {
+    const escaped = document.createRange();
+    escaped.setStartAfter(ancestorChip);
+    escaped.collapse(true);
+    return escaped;
+  }
+  return range;
+}
+
 /** 在光标处插入一串节点，并把光标放到最后一个节点之后。 */
-function insertNodes(nodes: Node[]) {
+function insertNodes(nodes: Node[], escapeChip = false) {
   const editor = editorRef.value;
   if (!editor || nodes.length === 0) return;
-  const range = currentRange();
+  let range = currentRange();
   if (!range) return;
+  if (escapeChip) {
+    range = escapeChipAncestor(range, editor);
+  }
   range.deleteContents();
   const fragment = document.createDocumentFragment();
   for (const node of nodes) fragment.appendChild(node);
@@ -353,6 +395,7 @@ function insertNodes(nodes: Node[]) {
     const selection = window.getSelection();
     selection?.removeAllRanges();
     selection?.addRange(caret);
+    savedRange = caret.cloneRange();
   }
   syncFromEditor();
 }
@@ -381,11 +424,16 @@ function insertText(text: string, source: InsertSource) {
   if (!text) return;
   const editor = editorRef.value;
   if (!editor) return;
-  // 打开编辑器时已经默认带入了"选中的那条"，再点一次同一条不该变成两份
-  if (draft.value.trim() === text.trim()) return;
+  // 仅跳过紧接在 seed 后第一次对同一条目的重复点击，允许用户后续有意重复插入
+  if (justSeededText !== null && justSeededText === text.trim() && draft.value.trim() === text.trim()) {
+    justSeededText = null;
+    return;
+  }
+  justSeededText = null;
 
-  const range = currentRange();
+  let range = currentRange();
   if (!range) return;
+  range = escapeChipAncestor(range, editor);
   const beforeRange = range.cloneRange();
   beforeRange.selectNodeContents(editor);
   beforeRange.setEnd(range.startContainer, range.startOffset);
@@ -400,15 +448,23 @@ function insertText(text: string, source: InsertSource) {
   nodes.push(createChip(text, source));
   if (after.length > 0 && !after.startsWith("\n")) nodes.push(document.createTextNode("\n"));
 
-  // 焦点不在编辑器时不要抢回来：用户会连着点好几条，抢焦点会让两个窗口来回闪
   const hadFocus = document.hasFocus();
-  insertNodes(nodes);
+  insertNodes(nodes, true);
   if (hadFocus) editor.focus();
 }
 
-/** 插入纯文本（粘贴、回车换行都走这里，保证 DOM 里只有文本节点）。 */
+/** 插入纯文本：优先走浏览器 insertText 命令以保留原生 Ctrl/Cmd+Z 撤销栈与末尾换行可见性。 */
 function insertPlainText(text: string) {
   if (!text) return;
+  const editor = editorRef.value;
+  if (editor && document.activeElement === editor) {
+    const ok = document.execCommand("insertText", false, text);
+    if (ok) {
+      markEditedChips();
+      syncFromEditor();
+      return;
+    }
+  }
   insertNodes([document.createTextNode(text)]);
 }
 
@@ -435,15 +491,18 @@ function applySeed(text: string) {
   if (draft.value.trim().length > 0) return;
   const editor = editorRef.value;
   if (!editor) return;
-  if (editor.childNodes.length > 0) return;
-  // 只挪光标，不抢焦点：面板那边可能正在连着挑素材
+  // 清掉浏览器退格后可能残留的空 <br> 节点
+  editor.innerHTML = "";
   const range = document.createRange();
   range.selectNodeContents(editor);
   range.collapse(false);
   const selection = window.getSelection();
   selection?.removeAllRanges();
   selection?.addRange(range);
+  savedRange = range.cloneRange();
+  justSeededText = null;
   insertText(text, "panel");
+  justSeededText = text.trim();
 }
 
 // ── 右侧历史栏 ────────────────────────────────────────────────────────────
@@ -459,24 +518,8 @@ function itemPreview(item: ClipboardItem) {
   return text.length > 160 ? `${text.slice(0, 160)}…` : text;
 }
 
-function itemTypeLabel(item: ClipboardItem) {
-  if (item.category === "folder") return "文件夹";
-  return `${categoryLabel[item.category]} / ${formatLabel[item.format]}`;
-}
-
-/** 当天的只显示时分，往前显示日期：侧栏窄，一行要放得下 */
 function itemTimeLabel(ts: number) {
-  const date = new Date(ts);
-  const now = new Date();
-  const clock = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-  if (date.toDateString() === now.toDateString()) return clock;
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (date.toDateString() === yesterday.toDateString()) return `昨天 ${clock}`;
-  if (date.getFullYear() === now.getFullYear()) {
-    return `${date.getMonth() + 1}月${date.getDate()}日`;
-  }
-  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
+  return formatSmartTime(ts);
 }
 
 async function loadSidebar() {
@@ -548,7 +591,9 @@ function resetEditor() {
   draft.value = "";
   hasContent.value = false;
   hasChips.value = false;
-  persistDraft();
+  savedRange = null;
+  justSeededText = null;
+  flushPersistDraft();
 }
 
 async function submit(action: "paste" | "copy" | "save") {
@@ -655,22 +700,37 @@ function handleKeydown(event: KeyboardEvent) {
   }
 }
 
+async function handleWindowBlur() {
+  flushPersistDraft();
+  const token = ++blurToken;
+  await new Promise((resolve) => window.setTimeout(resolve, 80));
+  if (token !== blurToken) return;
+  if (await isOwnWindowFrontmost()) return;
+  await new Promise((resolve) => window.setTimeout(resolve, 120));
+  if (token !== blurToken) return;
+  if (await isOwnWindowFrontmost()) return;
+  hidePopup().catch(() => undefined);
+}
+
 onMounted(async () => {
   loadDraft();
   window.addEventListener("keydown", handleKeydown);
+  window.addEventListener("blur", handleWindowBlur);
+  document.addEventListener("selectionchange", handleSelectionChange);
 
-  // onMounted 时模板已挂载，直接按保存的段落还原（contenteditable 不能靠 v-model）
   renderEditor();
 
   try {
     unlistenInsert = await subscribeEditorInsert((text) => insertText(text, "panel"));
     unlistenSeed = await subscribeEditorSeed((text) => applySeed(text));
     unlistenOpened = await subscribeEditorOpened(() => {
-      // 每次打开都回到"侧栏收起"的默认态；窗口宽度后端已经设回 420 了
       sidebarOpen.value = false;
       sidebarKeyword.value = "";
       pickedId.value = -1;
       focusAtEnd();
+    });
+    unlistenClipboard = await subscribeClipboardUpdates(() => {
+      if (sidebarOpen.value) void loadSidebar();
     });
   } catch {
     // 事件订阅失败不致死，仍可手动编辑
@@ -680,12 +740,16 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  flushPersistDraft();
   window.removeEventListener("keydown", handleKeydown);
+  window.removeEventListener("blur", handleWindowBlur);
+  document.removeEventListener("selectionchange", handleSelectionChange);
   if (sidebarTimer != null) window.clearTimeout(sidebarTimer);
   if (clearTimer != null) window.clearTimeout(clearTimer);
   unlistenInsert?.();
   unlistenSeed?.();
   unlistenOpened?.();
+  unlistenClipboard?.();
 });
 </script>
 
@@ -697,8 +761,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   background: var(--panel);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei",
-    sans-serif;
+  border: 1px solid var(--stroke);
 }
 
 .editor-bar {

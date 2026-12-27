@@ -109,6 +109,16 @@ const textInput = ref<HTMLTextAreaElement | null>(null);
 const toolbarRef = ref<HTMLElement | null>(null);
 const toolbarWidth = ref(520);
 const toolbarHeight = ref(40);
+/** 响应窗口 resize，避免首次打开或切换显示器时沿用旧视口尺寸导致裁剪/标注错位 */
+const viewportWidth = ref(Math.max(1, window.innerWidth));
+const viewportHeight = ref(Math.max(1, window.innerHeight));
+let loadRequestId = 0;
+let previewRafId: number | null = null;
+
+function syncViewportSize() {
+  viewportWidth.value = Math.max(1, window.innerWidth);
+  viewportHeight.value = Math.max(1, window.innerHeight);
+}
 
 const isDragging = computed(() => dragStart.value !== null && dragCurrent.value !== null);
 
@@ -125,8 +135,8 @@ const liveSelection = computed(() => {
 const activeSelection = computed(() => liveSelection.value ?? selection.value);
 
 /** 窗口 CSS 像素 → 原图像素 的换算系数 */
-const ratioX = computed(() => (frame.value ? frame.value.width / window.innerWidth : 1));
-const ratioY = computed(() => (frame.value ? frame.value.height / window.innerHeight : 1));
+const ratioX = computed(() => (frame.value ? frame.value.width / viewportWidth.value : 1));
+const ratioY = computed(() => (frame.value ? frame.value.height / viewportHeight.value : 1));
 
 /** 选区在原图上的裁剪矩形：最终出图、预览画布都以它为准，两边因此逐像素对齐 */
 const cropRect = computed<Rect | null>(() => {
@@ -161,8 +171,8 @@ function clamp(value: number, min: number, max: number) {
 function normalize(a: Point, b: Point): Rect {
   const x = Math.max(0, Math.min(a.x, b.x));
   const y = Math.max(0, Math.min(a.y, b.y));
-  const width = Math.min(Math.abs(b.x - a.x), window.innerWidth - x);
-  const height = Math.min(Math.abs(b.y - a.y), window.innerHeight - y);
+  const width = Math.min(Math.abs(b.x - a.x), viewportWidth.value - x);
+  const height = Math.min(Math.abs(b.y - a.y), viewportHeight.value - y);
   return { x, y, width, height };
 }
 
@@ -208,17 +218,18 @@ function resetSession() {
 }
 
 async function loadFrame() {
+  const requestId = ++loadRequestId;
+  syncViewportSize();
   resetSession();
   try {
     const payload = await invoke<FramePayload | null>("capture_frame");
+    if (requestId !== loadRequestId) return;
     if (!payload) {
       frame.value = null;
       errorMessage.value = "没有取到屏幕画面";
       logUi("loadFrame: payload=null");
       return;
     }
-    // 字段名对不上时 dataUrl 会是 undefined：<img> 挂不上 src，窗口就是纯黑，
-    // 而且既不触发 load 也不触发 error。这里显式拦下来，别再让它悄悄黑屏。
     if (typeof payload.dataUrl !== "string" || payload.dataUrl.length === 0) {
       frame.value = null;
       frameFailed.value = true;
@@ -230,10 +241,11 @@ async function loadFrame() {
     logUi(
       `loadFrame: payload ${payload.width}x${payload.height} url=${Math.round(payload.dataUrl.length / 1024)}KB`
     );
-    // <img> 由 Vue 挂上 src 后才加载；赶上缓存命中时 load 事件可能已经过去，补查一次
     await nextTick();
+    if (requestId !== loadRequestId) return;
     if (frameEl.value?.complete && frameEl.value.naturalWidth > 0) frameReady.value = true;
   } catch (err) {
+    if (requestId !== loadRequestId) return;
     frame.value = null;
     errorMessage.value = String(err);
     logUi(`loadFrame: invoke failed ${String(err)}`);
@@ -346,6 +358,7 @@ function drawMosaic(ctx: CanvasRenderingContext2D, shape: Shape) {
 function drawText(ctx: CanvasRenderingContext2D, shape: Shape) {
   const text = shape.text ?? "";
   if (!text) return;
+  ctx.save();
   ctx.font = fontOf(shape.size);
   ctx.textBaseline = "top";
   ctx.fillStyle = shape.color;
@@ -355,22 +368,28 @@ function drawText(ctx: CanvasRenderingContext2D, shape: Shape) {
   text.split("\n").forEach((line, index) => {
     ctx.fillText(line, shape.x1, shape.y1 + index * shape.size * LINE_HEIGHT);
   });
+  ctx.restore();
 }
 
 function drawShape(ctx: CanvasRenderingContext2D, shape: Shape) {
-  switch (shape.tool) {
-    case "arrow":
-      drawArrow(ctx, shape);
-      break;
-    case "rect":
-      drawRect(ctx, shape);
-      break;
-    case "mosaic":
-      drawMosaic(ctx, shape);
-      break;
-    case "text":
-      drawText(ctx, shape);
-      break;
+  ctx.save();
+  try {
+    switch (shape.tool) {
+      case "arrow":
+        drawArrow(ctx, shape);
+        break;
+      case "rect":
+        drawRect(ctx, shape);
+        break;
+      case "mosaic":
+        drawMosaic(ctx, shape);
+        break;
+      case "text":
+        drawText(ctx, shape);
+        break;
+    }
+  } finally {
+    ctx.restore();
   }
 }
 
@@ -407,8 +426,18 @@ function renderPreview() {
   drawShapes(ctx, crop, true, true);
 }
 
-// 画布在 v-if 里，watcher 默认先于 DOM 更新执行；用 post 保证拿到的是新挂载的元素
-watch([shapes, draft, cropRect, frameReady], renderPreview, { deep: true, flush: "post" });
+function scheduleRenderPreview() {
+  if (previewRafId !== null) return;
+  previewRafId = window.requestAnimationFrame(() => {
+    previewRafId = null;
+    renderPreview();
+  });
+}
+
+// 用浅监听 + rAF 合并每帧绘制，避免 mousemove 高频触发深度遍历和重复画马赛克
+watch([() => shapes.value.length, draft, cropRect, frameReady], scheduleRenderPreview, {
+  flush: "post"
+});
 
 /** 裁剪矩形 + 标注 → 一张 PNG data URL */
 function compose(crop: Rect): string {
@@ -511,7 +540,13 @@ function handleMouseUp(event: MouseEvent) {
   draft.value = null;
 
   if (pending) {
-    if (Math.hypot(pending.x2 - pending.x1, pending.y2 - pending.y1) >= MIN_SHAPE_PX) {
+    const dx = Math.abs(pending.x2 - pending.x1);
+    const dy = Math.abs(pending.y2 - pending.y1);
+    const valid =
+      pending.tool === "rect" || pending.tool === "mosaic"
+        ? dx >= MIN_SHAPE_PX && dy >= MIN_SHAPE_PX
+        : Math.hypot(dx, dy) >= MIN_SHAPE_PX;
+    if (valid) {
       pushShape(pending);
     }
     return;
@@ -557,6 +592,8 @@ function discardTextDraft() {
 }
 
 function handleTextKeyDown(event: KeyboardEvent) {
+  // 中文/日文/韩文输入法选词按回车时不能直接提交文字标注
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     commitTextDraft();
@@ -579,16 +616,23 @@ function measureTextWidth(text: string) {
   return widest;
 }
 
-/** 输入框跟着内容长，避免文字被折行——画布上是不折行的，折了预览和出图就对不上 */
+/** 输入框跟着内容长，同时限制在选区边界内，避免超出选区被静默裁切 */
 const textDraftStyle = computed(() => {
   const current = textDraft.value;
   if (!current) return {};
+  const left = current.x1 / ratioX.value;
+  const top = current.y1 / ratioY.value;
+  const sel = selection.value;
+  const maxWidth = sel ? Math.max(48, sel.x + sel.width - left) : viewportWidth.value - left;
+  const maxHeight = sel ? Math.max(28, sel.y + sel.height - top) : viewportHeight.value - top;
   const lines = Math.max(1, current.value.split("\n").length);
+  const desiredWidth = Math.max(48, measureTextWidth(current.value) + 12);
+  const desiredHeight = lines * FONT_CSS * LINE_HEIGHT + 6;
   return {
-    left: `${current.x1 / ratioX.value}px`,
-    top: `${current.y1 / ratioY.value}px`,
-    width: `${Math.max(48, measureTextWidth(current.value) + 12)}px`,
-    height: `${lines * FONT_CSS * LINE_HEIGHT + 6}px`,
+    left: `${left}px`,
+    top: `${top}px`,
+    width: `${Math.min(desiredWidth, maxWidth)}px`,
+    height: `${Math.min(desiredHeight, maxHeight)}px`,
     color: color.value
   };
 });
@@ -598,9 +642,9 @@ async function commit() {
   if (!crop || committing.value) return;
   if (textDraft.value) commitTextDraft();
   committing.value = true;
+  errorMessage.value = "";
   try {
     if (shapes.value.length === 0) {
-      // 没画标注：只回传一个矩形，裁剪和编码都在 Rust 里做，IPC 上一个字节的图片都不用传
       await invoke("capture_commit", {
         x: crop.x,
         y: crop.y,
@@ -610,9 +654,12 @@ async function commit() {
     } else {
       await invoke("capture_commit_image", { dataUrl: compose(crop) });
     }
-  } catch (err) {
-    errorMessage.value = String(err);
+    // 成功后清空冻结帧与选区，既释放内存，又避免下次打开闪烁上一张截图
+    resetSession();
     frame.value = null;
+  } catch (err) {
+    // 剪贴板短暂被占用时不清空 frame/shapes，允许用户再点一次「复制」重试
+    errorMessage.value = String(err);
   } finally {
     committing.value = false;
   }
@@ -668,10 +715,10 @@ const toolbarStyle = computed(() => {
   const gap = 10;
   const below = rect.y + rect.height + gap;
   const top =
-    below + toolbarHeight.value <= window.innerHeight
+    below + toolbarHeight.value <= viewportHeight.value
       ? below
       : rect.y - gap - toolbarHeight.value;
-  const left = clamp(rect.x, 8, Math.max(8, window.innerWidth - toolbarWidth.value - 8));
+  const left = clamp(rect.x, 8, Math.max(8, viewportWidth.value - toolbarWidth.value - 8));
   return { left: `${left}px`, top: `${Math.max(8, top)}px` };
 });
 
@@ -692,21 +739,20 @@ let unlistenFailed: (() => void) | null = null;
 
 onMounted(async () => {
   window.addEventListener("keydown", handleKeyDown);
-  // 移动与松开挂在 window 上：拖拽时鼠标可能滑出窗口（例如拖到另一块显示器），
-  // 只监听浮层元素的话松手事件会丢，选区会一直卡在"拖拽中"。
   window.addEventListener("mousemove", handleMouseMove);
   window.addEventListener("mouseup", handleMouseUp);
+  window.addEventListener("resize", syncViewportSize);
   unlistenShown = await listen("capture://shown", () => {
+    syncViewportSize();
     logUi(`event shown: viewport=${window.innerWidth}x${window.innerHeight}`);
     void loadFrame();
   });
   unlistenFailed = await listen<string>("capture://failed", (event) => {
+    resetSession();
     frame.value = null;
     errorMessage.value = event.payload;
     logUi(`event failed: ${event.payload}`);
   });
-  // 窗口是在启动时就建好的，但第一次显示时页面可能还没挂载完，
-  // 那样就会错过上面两个事件。挂载时主动拉一次，Rust 侧有帧就进入截图状态。
   logUi(`mounted: viewport=${window.innerWidth}x${window.innerHeight} dpr=${window.devicePixelRatio}`);
   await loadFrame();
 });
@@ -715,6 +761,11 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleKeyDown);
   window.removeEventListener("mousemove", handleMouseMove);
   window.removeEventListener("mouseup", handleMouseUp);
+  window.removeEventListener("resize", syncViewportSize);
+  if (previewRafId !== null) {
+    window.cancelAnimationFrame(previewRafId);
+    previewRafId = null;
+  }
   unlistenShown?.();
   unlistenFailed?.();
 });
@@ -763,7 +814,11 @@ onBeforeUnmount(() => {
           height: `${activeSelection.height}px`
         }"
       >
-        <div v-if="selectionImageSize" class="selection-size">
+        <div
+          v-if="selectionImageSize"
+          class="selection-size"
+          :class="{ 'is-inside': activeSelection.y < 28 }"
+        >
           {{ selectionImageSize.width }} × {{ selectionImageSize.height }}
         </div>
       </div>
@@ -831,6 +886,7 @@ onBeforeUnmount(() => {
             :class="{ active: color === item }"
             :style="{ background: item }"
             :title="item"
+            @mousedown.prevent
             @click="color = item"
           ></button>
         </div>
@@ -866,6 +922,7 @@ onBeforeUnmount(() => {
 
         <div class="divider"></div>
 
+        <div v-if="errorMessage && frame && !frameFailed" class="commit-error">{{ errorMessage }}</div>
         <button type="button" class="btn primary" :disabled="committing" @click="commit">
           {{ committing ? "处理中…" : "复制" }}
         </button>
@@ -915,6 +972,20 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 16px;
   white-space: nowrap;
+}
+
+.selection-size.is-inside {
+  top: 4px;
+  left: 4px;
+}
+
+.commit-error {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #ff6961;
+  font-size: 12px;
 }
 
 .annotation {

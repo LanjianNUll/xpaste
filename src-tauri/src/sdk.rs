@@ -8,14 +8,18 @@ use sqlx::SqlitePool;
 
 use crate::history_repository::HistoryFilter;
 use crate::models::{
-    decode_image_blob, decode_sync_image, encode_png, ClipboardItem, ClipboardItemRow, HistoryPage,
-    HistoryPageQuery, NewClipboardItem, SyncExportItem, SyncImportItem,
+    decode_image_blob, decode_sync_image, encode_png, encode_png_data, is_png_blob, ClipboardItem,
+    ClipboardItemRow, HistoryPage, HistoryPageQuery, NewClipboardItem, SyncExportItem,
+    SyncImportItem,
 };
-use crate::{classify, db, history_repository};
+use crate::{classify, clipboard, db, history_repository};
 
 const DEFAULT_LIMIT: i64 = 100;
 const MAX_LIMIT: i64 = 200;
+const MAX_BASE64_IMAGE_BYTES: usize = 30 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STORED_DIMENSION: u32 = 3840;
 // 收藏是用户精选的集合，主面板要能一页看全，默认限额比历史更宽。
 const FAVORITE_DEFAULT_LIMIT: i64 = 200;
 const FAVORITE_MAX_LIMIT: i64 = 1000;
@@ -115,10 +119,11 @@ impl ClipboardSdk {
             return Err("文本内容不能为空".to_string());
         }
         let classification = classify::classify_text(trimmed);
+        // 保留原始缩进与换行，不丢失代码片段前导空格
         self.save_if_new(NewClipboardItem {
             format: classification.format,
             category: classification.category,
-            text: Some(trimmed.to_string()),
+            text: Some(text),
             html: None,
             file_path: classification.file_path,
             color: classification.color,
@@ -132,34 +137,50 @@ impl ClipboardSdk {
     }
 
     pub async fn save_png_base64(&self, image_base64: String) -> Result<(), String> {
-        let encoded = image_base64
-            .split_once(',')
-            .map(|(_, data)| data)
-            .unwrap_or(&image_base64);
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|_| "图片 Base64 数据无效".to_string())?;
-        if png.len() > MAX_IMAGE_BYTES {
-            return Err("图片超过 20MB 限制".to_string());
-        }
-        let mut reader = image::ImageReader::new(Cursor::new(&png))
-            .with_guessed_format()
-            .map_err(|_| "图片格式不受支持".to_string())?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(MAX_IMAGE_BYTES as u64);
-        reader.limits(limits);
-        let rgba = reader
-            .decode()
-            .map_err(|_| "图片解码失败或占用内存过大".to_string())?
-            .to_rgba8();
-        let (width, height) = rgba.dimensions();
-        if rgba.len() > MAX_IMAGE_BYTES {
-            return Err("图片解码后超过 20MB 限制".to_string());
-        }
-        // 直接存压缩后的 PNG：体积通常只有 RGBA 的 1/5～1/20，
-        // 读取时再按需解码（见 models::decode_image_blob）。
+        let (png, width, height) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, i64, i64), String> {
+            let encoded = image_base64
+                .split_once(',')
+                .map(|(_, data)| data)
+                .unwrap_or(&image_base64)
+                .trim();
+            if encoded.is_empty() {
+                return Err("图片数据不能为空".to_string());
+            }
+            if encoded.len() > MAX_BASE64_IMAGE_BYTES {
+                return Err("图片数据超过大小限制".to_string());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| "图片 Base64 数据无效".to_string())?;
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err("图片超过 20MB 限制".to_string());
+            }
+            let mut reader = image::ImageReader::new(Cursor::new(&bytes))
+                .with_guessed_format()
+                .map_err(|_| "图片格式不受支持".to_string())?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+            reader.limits(limits);
+            let rgba = reader
+                .decode()
+                .map_err(|_| "图片解码失败或占用内存过大".to_string())?
+                .to_rgba8();
+            let (w, h) = rgba.dimensions();
+            // 非 PNG（如 JPEG/WebP/GIF）或超 3840px 时统一转码为合法 PNG，避免后续误当成旧 RGBA 擦除
+            if is_png_blob(&bytes) && w <= MAX_STORED_DIMENSION && h <= MAX_STORED_DIMENSION {
+                Ok((bytes, i64::from(w), i64::from(h)))
+            } else {
+                let max_dim = (w > MAX_STORED_DIMENSION || h > MAX_STORED_DIMENSION)
+                    .then_some(MAX_STORED_DIMENSION);
+                encode_png_data(rgba.into_raw(), i64::from(w), i64::from(h), max_dim)
+                    .ok_or_else(|| "图片转码 PNG 失败".to_string())
+            }
+        })
+        .await
+        .map_err(|err| format!("图片处理线程异常：{err}"))??;
+
         self.save_if_new(NewClipboardItem {
             format: "image".to_string(),
             category: "image".to_string(),
@@ -168,8 +189,8 @@ impl ClipboardSdk {
             file_path: None,
             color: None,
             image: Some(png),
-            image_width: Some(i64::from(width)),
-            image_height: Some(i64::from(height)),
+            image_width: Some(width),
+            image_height: Some(height),
             created_at: now_ms(),
         })
         .await
@@ -201,19 +222,21 @@ impl ClipboardSdk {
         if row.format != "image" {
             return Err("该记录不是图片".to_string());
         }
+        let bytes = row.image.ok_or_else(|| "图片数据损坏".to_string())?;
+        let width = row.image_width;
+        let height = row.image_height;
         let max_dimension = thumbnail.then_some(240);
-        let encoded = encode_png(
-            row.image.ok_or_else(|| "图片数据损坏".to_string())?,
-            row.image_width,
-            row.image_height,
-            max_dimension,
-        );
-        encoded.ok_or_else(|| "图片数据损坏".to_string())
+        tokio::task::spawn_blocking(move || encode_png(bytes, width, height, max_dimension))
+            .await
+            .map_err(|err| format!("图片编码线程异常：{err}"))?
+            .ok_or_else(|| "图片数据损坏".to_string())
     }
 
     pub async fn copy_item(&self, source: ItemSource, id: i64) -> Result<(), String> {
         let row = self.get_row(source, id).await?;
-        write_to_clipboard(row)
+        tokio::task::spawn_blocking(move || write_to_clipboard(row))
+            .await
+            .map_err(|err| format!("写入剪贴板线程异常：{err}"))?
     }
 
     /// 取一条记录的完整文本，供编辑器插入素材使用。
@@ -231,23 +254,12 @@ impl ClipboardSdk {
             .unwrap_or_default())
     }
 
-    /// 收藏切换：已收藏则取消（返回 false），否则把历史条目整行快照进收藏表（返回 true）。
+    /// 收藏切换：单事务原子操作，保留原 copy_count 与 source_device。
     pub async fn toggle_favorite(&self, id: i64) -> Result<bool, String> {
-        let (content_hash, created_at) = db::get_item_favorite_source(&self.pool, id)
+        db::toggle_favorite_tx(&self.pool, id, now_ms())
             .await
             .map_err(database_error)?
-            .ok_or_else(|| "记录不存在".to_string())?;
-        if db::delete_favorite_by_hash(&self.pool, &content_hash)
-            .await
-            .map_err(database_error)?
-        {
-            return Ok(false);
-        }
-        let row = self.get_row(ItemSource::History, id).await?;
-        db::insert_favorite(&self.pool, &row, &content_hash, created_at, now_ms())
-            .await
-            .map_err(database_error)?;
-        Ok(true)
+            .ok_or_else(|| "记录不存在".to_string())
     }
 
     pub async fn remove_favorite(&self, id: i64) -> Result<(), String> {
@@ -322,19 +334,24 @@ impl ClipboardSdk {
             .map_err(database_error)
     }
 
-    /// 多设备同步：取出 `since_ts` 之后新增的记录（时间正序）。
-    ///
-    /// 单次上限 200 条，避免一次把整个历史塞进一个请求。
+    /// 多设备同步：取出 `(since_ts, since_id)` 之后本机新增的记录（时间正序）。
     pub async fn sync_export(
         &self,
         since_ts: i64,
+        since_id: Option<i64>,
         limit: Option<i64>,
         include_images: bool,
     ) -> Result<Vec<SyncExportItem>, String> {
         let limit = limit.unwrap_or(SYNC_BATCH).clamp(1, SYNC_BATCH);
-        db::sync_export_items(&self.pool, since_ts, limit, include_images)
-            .await
-            .map_err(database_error)
+        db::sync_export_items(
+            &self.pool,
+            since_ts,
+            since_id.unwrap_or(0),
+            limit,
+            include_images,
+        )
+        .await
+        .map_err(database_error)
     }
 
     /// 多设备同步：把对端记录写进本地库，返回真正新增的条数。
@@ -389,9 +406,9 @@ fn write_to_clipboard(row: ClipboardItemRow) -> Result<(), String> {
     match row.format.as_str() {
         "image" => {
             let bytes = row.image.ok_or_else(|| "图片数据损坏".to_string())?;
-            // 新库里是 PNG，旧库里是 RGBA：统一解成 RGBA 再交给系统剪贴板
             let (rgba, width, height) = decode_image_blob(bytes, row.image_width, row.image_height)
                 .ok_or_else(|| "图片数据损坏".to_string())?;
+            clipboard::suppress_self_write_image(&rgba, width as usize, height as usize);
             clipboard
                 .set_image(ImageData {
                     width: width as usize,
@@ -401,26 +418,34 @@ fn write_to_clipboard(row: ClipboardItemRow) -> Result<(), String> {
                 .map_err(|err| format!("写入剪贴板失败：{err}"))?;
         }
         "html" => {
-            if let Some(html) = row.html {
-                clipboard
-                    .set_html(html, row.text)
-                    .map_err(|err| format!("写入剪贴板失败：{err}"))?;
+            let html = row.html.ok_or_else(|| "HTML 内容为空".to_string())?;
+            if let Some(ref alt) = row.text {
+                clipboard::suppress_self_write_text(alt);
             }
+            clipboard
+                .set_html(html, row.text)
+                .map_err(|err| format!("写入剪贴板失败：{err}"))?;
         }
-        // 文件/文件夹记录写回的就是完整路径：多选时一行一个路径。
         "file" => {
-            if let Some(text) = row.text.or(row.file_path) {
-                clipboard
-                    .set_text(text)
-                    .map_err(|err| format!("写入剪贴板失败：{err}"))?;
-            }
+            let text = row
+                .text
+                .or(row.file_path)
+                .ok_or_else(|| "文件路径为空".to_string())?;
+            clipboard::suppress_self_write_text(&text);
+            clipboard
+                .set_text(text)
+                .map_err(|err| format!("写入剪贴板失败：{err}"))?;
         }
         _ => {
-            if let Some(text) = row.text.or(row.file_path).or(row.color) {
-                clipboard
-                    .set_text(text)
-                    .map_err(|err| format!("写入剪贴板失败：{err}"))?;
-            }
+            let text = row
+                .text
+                .or(row.file_path)
+                .or(row.color)
+                .ok_or_else(|| "记录内容为空".to_string())?;
+            clipboard::suppress_self_write_text(&text);
+            clipboard
+                .set_text(text)
+                .map_err(|err| format!("写入剪贴板失败：{err}"))?;
         }
     }
     Ok(())
@@ -457,32 +482,37 @@ fn sanitize_import(mut item: SyncImportItem) -> Option<SyncImportItem> {
         item.color = None;
         item.file_path = None;
     } else {
-        // 文字记录不会带图片，防止对端把大块 Base64 混进文本记录
         item.image = None;
-        if item.format.is_empty() {
+        if !matches!(item.format.as_str(), "text" | "html" | "file" | "color") {
             item.format = "text".to_string();
         }
-        if item.category.is_empty() {
-            item.category = item.format.clone();
+        if !matches!(item.category.as_str(), "text" | "link" | "file" | "folder") {
+            item.category = if item.format == "file" {
+                "file".to_string()
+            } else {
+                "text".to_string()
+            };
         }
 
-        let has_content = item
-            .text
-            .as_deref()
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false)
-            || item.html.is_some()
-            || item.color.is_some()
-            || item.file_path.is_some();
+        let non_empty = |opt: Option<&str>| opt.map(|v| !v.trim().is_empty()).unwrap_or(false);
+        let has_content = non_empty(item.text.as_deref())
+            || non_empty(item.html.as_deref())
+            || non_empty(item.color.as_deref())
+            || non_empty(item.file_path.as_deref());
         if !has_content {
             return None;
         }
 
-        let total = [item.text.as_ref(), item.html.as_ref(), item.file_path.as_ref()]
-            .into_iter()
-            .flatten()
-            .map(String::len)
-            .sum::<usize>();
+        let total = [
+            item.text.as_ref(),
+            item.html.as_ref(),
+            item.file_path.as_ref(),
+            item.color.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .sum::<usize>();
         if total > SYNC_MAX_TEXT_BYTES {
             return None;
         }

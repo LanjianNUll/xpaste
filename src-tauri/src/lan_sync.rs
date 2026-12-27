@@ -1,55 +1,46 @@
-//! 局域网直连同步。
-//!
-//! 为什么要有这条通道：中继走公网，家里/公司网络偶尔会把请求拦掉
-//! （WebView 里表现为 `Load failed`），而两台设备明明就在同一个 Wi-Fi 下。
-//! 这里用「UDP 子网广播发现 + TCP 直传」把同一房间的设备连起来，不依赖任何服务器。
-//!
-//! 分工刻意和前端保持一致：Rust 只搬字节，拿到的是已经用房间密钥加密好的
-//! `{id, iv, ct}`，既解不开内容也不知道明文。房间号是同步码派生出来的哈希，
-//! 只用来做路由过滤——同网段的陌生设备即使收到包，房间对不上也不会收。
-//!
-//! 广播再稳也有收不到的时候（跨网段、AP 隔离、VLAN）。所以还留了一条纯手动的
-//! 路径：`add_peer` 直接登记一个 `ip:port`，跳过发现只走 TCP。只要两台机器能
-//! 互相路由，这条路就能通——它是"一定要同步上"时的保底手段。
-//!
-//! 发现与传输端口固定（见 `DISCOVERY_PORT` / `SERVICE_PORT`），两台设备
-//! 无需任何配置即可互找。传输端口刻意**独占**绑定：宁可明确报错，也不能让
-//! 两个进程分走连接后各自静默拒绝。
+//! 局域网直连同步（HMAC-SHA256 鉴权 + 防 DoS + 线程存活恢复）。
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 
-/// 发现端口：组播包只在这上面收发。
+type HmacSha256 = Hmac<Sha256>;
+
 pub const DISCOVERY_PORT: u16 = 47831;
-/// 传输端口：接收对端推来的密文记录。
 pub const SERVICE_PORT: u16 = 47832;
 
-/// 链路本地组播组，TTL 固定 1，路由器不会把它转发出局域网。
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 72, 31);
-
-/// 每隔多久喊一次「我在」。3 秒足够让对端在下一轮同步（5 秒）前看到自己。
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
-/// 多久没听到某台设备就认为它离线了：留 4 个宣告周期，避免偶发丢包就抖动。
 const PEER_TTL: Duration = Duration::from_secs(12);
 
-/// 探测用：只想知道"通不通"，等太久会拖慢整轮同步，1.5 秒足够。
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
-/// 真正推送用：包可能带图片（几百 KB），握手也要给足时间——
-/// 在拥挤的 Wi-Fi 上手握 1 秒多很正常，超时会白白丢掉一整批内容。
+const PROBE_IO_TIMEOUT: Duration = Duration::from_millis(2500);
 const PUBLISH_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const PUBLISH_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// 收件箱上限：一次同步搬几十条，正常远达不到；超了丢最旧的，防止内存无限涨。
 const INBOX_MAX_RECORDS: usize = 2000;
 const INBOX_MAX_BYTES: usize = 96 * 1024 * 1024;
+/// 单条 TCP JSON 帧上限（24 MB），防止同网段未鉴权连接发送无换行流打爆内存。
+const MAX_TCP_FRAME_BYTES: u64 = 24 * 1024 * 1024;
+/// 单包记录条数上限。
+const MAX_ITEMS_PER_PACKET: usize = 500;
+/// 最大并发入站 TCP 连接数，防止线程耗尽 DoS。
+const MAX_CONCURRENT_CONNS: usize = 16;
+/// 最大邻居数，防止伪造 UDP 广播撑爆节点表并阻塞顺序同步。
+const MAX_PEERS: usize = 32;
+/// 鉴权报文时间窗（±120 秒），抵御局域网重放攻击。
+const MAC_TIME_WINDOW_MS: i64 = 120_000;
+/// 本机网卡 IP 缓存时间，避免每个 UDP 包重复枚举系统网卡。
+const LOCAL_IPS_CACHE_TTL: Duration = Duration::from_secs(10);
 
-/// 一条传输记录。字段与前端 `RemoteRecord` 完全对齐，Rust 不解释内容。
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LanRecord {
     pub id: String,
@@ -61,22 +52,21 @@ pub struct LanRecord {
     pub ts: i64,
 }
 
-/// 前端看到的邻居设备。
+impl LanRecord {
+    fn approx_bytes(&self) -> usize {
+        self.id.len() + self.kind.len() + self.iv.len() + self.ct.len() + 64
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanPeer {
     pub addr: String,
     pub device: String,
     pub last_seen_ms: i64,
-    /// 用户手动填的地址：不参与 TTL 淘汰，广播被挡住时全靠这条链路
     pub manual: bool,
 }
 
-/// 一次连通性探测的结果。
-///
-/// 发现靠 UDP 广播，传输走 TCP：能"看见"对方，不代表能连上对方
-/// （Windows 防火墙默认拦入站、AP 隔离、端口被占都会这样）。界面上
-/// 把这两件事分开说，用户才不会被"1 台设备 + 0 条"绕晕。
 #[derive(Clone, Serialize)]
 pub struct PeerProbe {
     pub addr: String,
@@ -85,33 +75,31 @@ pub struct PeerProbe {
     pub error: String,
 }
 
-/// 一键体检的结果。
-///
-/// "同步不了"有五六种完全不同的原因（没开同步、端口被占、广播被拦、防火墙拦入站、
-/// 两台码不一致、本机没有本地网络权限），界面上只显示一句"0 条"根本分不清。
-/// 这里把每一条判据都摆出来，用户（和我们）照着看就知道卡在哪一步。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishResult {
+    /// 成功接收本批记录的对端地址列表（供前端按对端独立推进水位）
+    pub accepted_addrs: Vec<String>,
+    /// 失败的对端及原因（部分失败时不丢错误信息）
+    pub failures: Vec<String>,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanDiagnosis {
-    /// 后台线程是否真的起来了（false 基本等于端口被旧版本占着）
     pub started: bool,
     pub room_configured: bool,
     pub device: String,
     pub service_port: u16,
     pub discovery_port: u16,
-    /// 本机可被对方填写的地址
     pub local_addrs: Vec<String>,
-    /// 最近一次失败原因
     pub last_error: String,
-    /// 逐个邻居的 TCP 握手结果
     pub peers: Vec<PeerProbe>,
-    /// 收件箱里还没被前端取走的条数
     pub inbox: usize,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Packet {
-    /// `announce` / `push`
     op: String,
     #[serde(default)]
     room: String,
@@ -119,9 +107,12 @@ struct Packet {
     device: String,
     #[serde(default)]
     port: u16,
-    /// 进程实例号：用来忽略自己发出的组播（同一台机器多实例时也不会认错）
     #[serde(default)]
     iid: String,
+    #[serde(default)]
+    ts: i64,
+    #[serde(default)]
+    mac: String,
     #[serde(default)]
     items: Vec<LanRecord>,
 }
@@ -136,19 +127,18 @@ struct Reply {
 struct Peer {
     device: String,
     last_seen: Instant,
-    /// 手动添加的设备：即使暂时没收到它的宣告也一直保留
     manual: bool,
 }
 
 struct Inner {
-    /// 房间号（同步码派生），空表示未启用
     room: String,
+    /// 房间专属 LAN 鉴权密钥（由前端基于同步密钥通过 HKDF 派生，不随明文广播发送）
+    auth_key: Vec<u8>,
     device: String,
     iid: String,
     peers: HashMap<String, Peer>,
-    inbox: Vec<LanRecord>,
+    inbox: VecDeque<LanRecord>,
     inbox_bytes: usize,
-    /// 最近一次传输失败的原因，给前端做提示
     last_error: String,
 }
 
@@ -156,30 +146,37 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             room: String::new(),
+            auth_key: Vec::new(),
             device: "Device".to_string(),
             iid: format!("{}-{}", now_ms(), std::process::id()),
             peers: HashMap::new(),
-            inbox: Vec::new(),
+            inbox: VecDeque::new(),
             inbox_bytes: 0,
             last_error: String::new(),
         }
     }
 }
 
-/// 全局状态。线程只启动一次，靠 `room` 是否为空来决定要不要收发，
-/// 这样换同步码时不用重启监听，也就不会有端口占用问题。
 pub struct LanSync {
     inner: Mutex<Inner>,
-    started: AtomicBool,
+    server_alive: AtomicBool,
+    discovery_alive: AtomicBool,
+    active_conns: AtomicUsize,
 }
 
 impl Default for LanSync {
     fn default() -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
-            started: AtomicBool::new(false),
+            server_alive: AtomicBool::new(false),
+            discovery_alive: AtomicBool::new(false),
+            active_conns: AtomicUsize::new(0),
         }
     }
+}
+
+fn lock_inner(sync: &LanSync) -> std::sync::MutexGuard<'_, Inner> {
+    sync.inner.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn now_ms() -> i64 {
@@ -189,36 +186,137 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// 计算报文的 HMAC-SHA256 认证标签（覆盖关键头部、时间戳与所有密文记录摘要）。
+fn compute_packet_mac(key: &[u8], packet: &Packet) -> Option<String> {
+    if key.is_empty() {
+        return None;
+    }
+    let mut items_hasher = Sha256::new();
+    items_hasher.update((packet.items.len() as u64).to_le_bytes());
+    for item in &packet.items {
+        items_hasher.update(item.id.as_bytes());
+        items_hasher.update([0u8]);
+        items_hasher.update(item.iv.as_bytes());
+        items_hasher.update([0u8]);
+        items_hasher.update(item.ct.as_bytes());
+        items_hasher.update([0u8]);
+    }
+    let items_digest = items_hasher.finalize();
+
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    mac.update(packet.op.as_bytes());
+    mac.update(b"|");
+    mac.update(packet.room.as_bytes());
+    mac.update(b"|");
+    mac.update(packet.device.as_bytes());
+    mac.update(b"|");
+    mac.update(&packet.port.to_le_bytes());
+    mac.update(b"|");
+    mac.update(packet.iid.as_bytes());
+    mac.update(b"|");
+    mac.update(&packet.ts.to_le_bytes());
+    mac.update(b"|");
+    mac.update(&items_digest);
+    Some(hex::encode(mac.finalize().into_bytes()))
+}
+
+fn verify_packet_mac(key: &[u8], packet: &Packet) -> bool {
+    // 若配置了 auth_key，严格要求合法 MAC 且时间戳在 ±120s 窗口内，防伪造与重放。
+    if key.is_empty() {
+        return true;
+    }
+    if packet.mac.is_empty() {
+        return false;
+    }
+    let now = now_ms();
+    if (now - packet.ts).abs() > MAC_TIME_WINDOW_MS {
+        return false;
+    }
+    let Ok(provided) = hex::decode(&packet.mac) else {
+        return false;
+    };
+    let Some(expected_hex) = compute_packet_mac(key, packet) else {
+        return false;
+    };
+    let Ok(expected) = hex::decode(expected_hex) else {
+        return false;
+    };
+    // 恒定时间比对
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in provided.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn build_signed_packet(
+    op: &str,
+    room: String,
+    auth_key: &[u8],
+    device: String,
+    iid: String,
+    items: Vec<LanRecord>,
+) -> Packet {
+    let mut packet = Packet {
+        op: op.to_string(),
+        room,
+        device,
+        port: SERVICE_PORT,
+        iid,
+        ts: now_ms(),
+        mac: String::new(),
+        items,
+    };
+    if let Some(mac) = compute_packet_mac(auth_key, &packet) {
+        packet.mac = mac;
+    }
+    packet
+}
+
 impl LanSync {
-    /// 记录当前房间并确保后台线程已启动。房间没变时是纯赋值，开销可忽略。
-    pub fn configure(&self, room: &str, device: &str) -> Result<(), String> {
+    /// 记录当前房间与鉴权密钥并确保后台线程运行；换房间时清空旧收件箱与自动发现节点。
+    pub fn configure(&self, room: &str, device: &str, auth_key_hex: Option<&str>) -> Result<(), String> {
+        let parsed_key = match auth_key_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hex_str) => hex::decode(hex_str).map_err(|_| "局域网鉴权密钥格式无效".to_string())?,
+            None => Vec::new(),
+        };
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_inner(self);
+            let room_changed = inner.room != room || inner.auth_key != parsed_key;
             inner.room = room.to_string();
+            inner.auth_key = parsed_key;
             inner.device = device.to_string();
             if inner.room.is_empty() {
                 inner.peers.clear();
                 inner.inbox.clear();
                 inner.inbox_bytes = 0;
+            } else if room_changed {
+                // 切换同步码/房间后立即清掉旧房间的密文与自动发现节点，保留手动地址供重连
+                inner.peers.retain(|_, peer| peer.manual);
+                inner.inbox.clear();
+                inner.inbox_bytes = 0;
+                inner.last_error.clear();
             }
         }
         self.ensure_threads();
         Ok(())
     }
 
-    /// 停止收发：清空房间与邻居，线程保留（下次开启不必重新绑定端口）。
     pub fn stop(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_inner(self);
         inner.room.clear();
+        inner.auth_key.clear();
         inner.peers.clear();
         inner.inbox.clear();
         inner.inbox_bytes = 0;
         inner.last_error.clear();
     }
 
-    /// 当前在线的同房间设备。
     pub fn peers(&self) -> Vec<LanPeer> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_inner(self);
         inner.prune();
         let mut list: Vec<LanPeer> = inner
             .peers
@@ -230,16 +328,10 @@ impl LanSync {
                 manual: peer.manual,
             })
             .collect();
-        // 手动填的排前面：出问题时用户最先要看的是自己指定的那条链路
         list.sort_by(|a, b| b.manual.cmp(&a.manual).then(a.addr.cmp(&b.addr)));
         list
     }
 
-    /// 手动登记一台设备。
-    ///
-    /// 为什么需要它：UDP 广播在跨网段、开了 AP 隔离的 Wi-Fi、公司 VLAN 里都可能
-    /// 完全收不到，这时"自动发现"永远 0 台，界面再准也没用。填一个 IP 就走
-    /// 纯 TCP 直连，只要两台机器能互相路由就一定能传——这是保底路径。
     pub fn add_peer(&self, addr: &str) -> Result<String, String> {
         let parsed = parse_peer_addr(addr)?;
         if parsed.ip().is_loopback() {
@@ -248,8 +340,11 @@ impl LanSync {
         if is_local_ip(parsed.ip()) {
             return Err("这是本机网卡地址，请填另一台电脑的 IP".to_string());
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_inner(self);
         let key = parsed.to_string();
+        if !inner.peers.contains_key(&key) && inner.peers.len() >= MAX_PEERS {
+            return Err(format!("设备数量已达上限（{MAX_PEERS} 台）"));
+        }
         inner
             .peers
             .entry(key.clone())
@@ -265,76 +360,80 @@ impl LanSync {
         Ok(key)
     }
 
-    /// 撤销一条手动登记。
     pub fn remove_peer(&self, addr: &str) -> bool {
         let Ok(parsed) = parse_peer_addr(addr) else {
             return false;
         };
-        let mut inner = self.inner.lock().unwrap();
-        match inner.peers.get_mut(&parsed.to_string()) {
+        let mut inner = lock_inner(self);
+        let key = parsed.to_string();
+        match inner.peers.get(&key) {
             Some(peer) if peer.manual => {
-                // 只摘掉"手动"标记；它若还在广播，下一轮会自动以自动发现的身份回来
-                inner.peers.remove(&parsed.to_string());
+                inner.peers.remove(&key);
                 true
             }
             _ => false,
         }
     }
 
-    /// 把密文记录推给所有邻居，返回成功接收的设备数。
-    pub fn publish(&self, items: Vec<LanRecord>) -> Result<usize, String> {
+    /// 把密文记录推给指定或全部邻居，返回逐台成功地址与失败原因（支持按对端独立水位）。
+    pub fn publish_to(
+        &self,
+        items: Vec<LanRecord>,
+        only_addrs: Option<Vec<String>>,
+    ) -> Result<PublishResult, String> {
         if items.is_empty() {
-            return Ok(0);
+            return Ok(PublishResult {
+                accepted_addrs: Vec::new(),
+                failures: Vec::new(),
+            });
         }
-        let targets = {
-            let mut inner = self.inner.lock().unwrap();
+        let (targets, room, auth_key, device) = {
+            let mut inner = lock_inner(self);
             if inner.room.is_empty() {
                 return Err("局域网同步未开启".to_string());
             }
             inner.prune();
-            inner
-                .peers
-                .keys()
-                .filter_map(|addr| addr.parse::<SocketAddr>().ok())
-                .collect::<Vec<_>>()
+            let list: Vec<SocketAddr> = match only_addrs {
+                Some(filter) => filter
+                    .into_iter()
+                    .filter(|addr| inner.peers.contains_key(addr))
+                    .filter_map(|addr| addr.parse::<SocketAddr>().ok())
+                    .collect(),
+                None => inner
+                    .peers
+                    .keys()
+                    .filter_map(|addr| addr.parse::<SocketAddr>().ok())
+                    .collect(),
+            };
+            (list, inner.room.clone(), inner.auth_key.clone(), inner.device.clone())
         };
         if targets.is_empty() {
-            return Ok(0);
+            return Ok(PublishResult {
+                accepted_addrs: Vec::new(),
+                failures: Vec::new(),
+            });
         }
 
-        let (room, device) = {
-            let inner = self.inner.lock().unwrap();
-            (inner.room.clone(), inner.device.clone())
-        };
-        let packet = Packet {
-            op: "push".to_string(),
-            room,
-            device,
-            port: SERVICE_PORT,
-            iid: String::new(),
-            items,
-        };
+        let packet = build_signed_packet("push", room, &auth_key, device, String::new(), items);
         let Ok(line) = serde_json::to_string(&packet) else {
             return Err("记录序列化失败".to_string());
         };
 
-        let mut accepted = 0usize;
-        let mut failures: Vec<String> = Vec::new();
+        let mut accepted_addrs = Vec::new();
+        let mut failures = Vec::new();
         for addr in targets {
-            // 局域网里第一次握手偶尔会撞上对端 accept 队列满/短暂忙，重试一次
-            // 比直接报"发送失败"划算得多——用户看到的差别是"同步上了"和"又坏了"。
-            let mut result = send_line_with(addr, &line, PUBLISH_CONNECT_TIMEOUT);
+            let mut result = send_line_with(addr, &line, PUBLISH_CONNECT_TIMEOUT, PUBLISH_IO_TIMEOUT);
             if result.is_err() {
                 std::thread::sleep(Duration::from_millis(150));
-                result = send_line_with(addr, &line, PUBLISH_CONNECT_TIMEOUT);
+                result = send_line_with(addr, &line, PUBLISH_CONNECT_TIMEOUT, PUBLISH_IO_TIMEOUT);
             }
             match result {
                 Ok(true) => {
-                    accepted += 1;
-                    if let Ok(mut inner) = self.inner.lock() {
-                        if let Some(peer) = inner.peers.get_mut(&addr.to_string()) {
-                            peer.last_seen = Instant::now();
-                        }
+                    let key = addr.to_string();
+                    accepted_addrs.push(key.clone());
+                    let mut inner = lock_inner(self);
+                    if let Some(peer) = inner.peers.get_mut(&key) {
+                        peer.last_seen = Instant::now();
                     }
                 }
                 Ok(false) => failures.push(format!("{addr} 拒绝接收（同步码可能不一致）")),
@@ -342,24 +441,20 @@ impl LanSync {
             }
         }
 
-        let mut inner = self.inner.lock().unwrap();
-        inner.last_error = if accepted == 0 {
-            failures.join("；")
-        } else {
-            String::new()
-        };
-        Ok(accepted)
+        let mut inner = lock_inner(self);
+        // 只要存在失败节点就保留错误信息，不再因部分成功而悄悄吞掉
+        inner.last_error = failures.join("；");
+        Ok(PublishResult {
+            accepted_addrs,
+            failures,
+        })
     }
 
-    /// 探一遍每个邻居的传输端口。
-    ///
-    /// 发的是空 items 的 push：对端只会回应 ok，不会往列表里写任何东西。
-    /// 这一步能把"看得见但连不上"和"能连上但没内容"彻底区分开。
     pub fn probe(&self) -> Vec<PeerProbe> {
-        let targets = {
-            let mut inner = self.inner.lock().unwrap();
+        let (targets, room, auth_key, device) = {
+            let mut inner = lock_inner(self);
             inner.prune();
-            inner
+            let list = inner
                 .peers
                 .iter()
                 .filter_map(|(addr, peer)| {
@@ -367,28 +462,14 @@ impl LanSync {
                         .ok()
                         .map(|parsed| (parsed, peer.device.clone()))
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (list, inner.room.clone(), inner.auth_key.clone(), inner.device.clone())
         };
-        if targets.is_empty() {
+        if targets.is_empty() || room.is_empty() {
             return Vec::new();
         }
 
-        let (room, device) = {
-            let inner = self.inner.lock().unwrap();
-            (inner.room.clone(), inner.device.clone())
-        };
-        if room.is_empty() {
-            return Vec::new();
-        }
-
-        let packet = Packet {
-            op: "push".to_string(),
-            room,
-            device,
-            port: SERVICE_PORT,
-            iid: String::new(),
-            items: Vec::new(),
-        };
+        let packet = build_signed_packet("push", room, &auth_key, device, String::new(), Vec::new());
         let Ok(line) = serde_json::to_string(&packet) else {
             return Vec::new();
         };
@@ -411,31 +492,27 @@ impl LanSync {
             .collect()
     }
 
-    /// 取走并清空收件箱。前端拿到后自行解密、入库。
     pub fn take(&self) -> Vec<LanRecord> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_inner(self);
         inner.inbox_bytes = 0;
-        std::mem::take(&mut inner.inbox)
+        inner.inbox.drain(..).collect()
     }
 
-    /// 收件箱待处理条数（前端用来判断要不要立刻拉一轮）。
-    pub fn pending(&self) -> usize {
-        self.inner.lock().unwrap().inbox.len()
-    }
-
-    /// 后台线程出错时记一笔，前端能通过 lan_sync_error 读到。
     pub fn note_error(&self, message: String) {
-        self.inner.lock().unwrap().last_error = message;
+        lock_inner(self).last_error = message;
     }
 
     pub fn last_error(&self) -> String {
-        self.inner.lock().unwrap().last_error.clone()
+        lock_inner(self).last_error.clone()
     }
 
-    /// 体检：把"能不能同步"拆成几个可判断的事实。
+    pub fn is_started(&self) -> bool {
+        self.server_alive.load(Ordering::SeqCst)
+    }
+
     pub fn diagnose(&self) -> LanDiagnosis {
         let (room_configured, device, last_error, inbox) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = lock_inner(self);
             (
                 !inner.room.is_empty(),
                 inner.device.clone(),
@@ -444,63 +521,68 @@ impl LanSync {
             )
         };
         LanDiagnosis {
-            started: self.started.load(Ordering::SeqCst),
+            started: self.is_started(),
             room_configured,
             device,
             service_port: SERVICE_PORT,
             discovery_port: DISCOVERY_PORT,
             local_addrs: local_addresses(),
             last_error,
-            // 没开房间时别去握手，免得对端看到一个空房间的探测
             peers: if room_configured { self.probe() } else { Vec::new() },
             inbox,
         }
     }
 
     fn ensure_threads(&self) {
-        if self.started.load(Ordering::SeqCst) {
-            return;
+        if !self.server_alive.load(Ordering::SeqCst)
+            && !self.server_alive.swap(true, Ordering::SeqCst)
+        {
+            lock_inner(self).last_error.clear();
+            let spawned = std::thread::Builder::new()
+                .name("xpaste-lan-server".into())
+                .spawn(move || {
+                    struct AliveGuard;
+                    impl Drop for AliveGuard {
+                        fn drop(&mut self) {
+                            global().server_alive.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = AliveGuard;
+                    if let Err(err) = serve_loop() {
+                        crate::clipboard::log_line(&format!("[lan-sync] server: {err}"));
+                        global().note_error(err);
+                    }
+                });
+            if spawned.is_err() {
+                self.server_alive.store(false, Ordering::SeqCst);
+            }
         }
-        // 先探一下端口：被另一个实例占着就别抢，直接把话说清楚。
-        // 复制管理器常年挂在菜单栏，用户装完新版本往往没退旧版本，
-        // 两个实例抢同一个端口时连接会被分流，表现就是时好时坏、多数 0 条。
-        if let Ok(stream) = TcpStream::connect_timeout(
-            &SocketAddr::from(([127, 0, 0, 1], SERVICE_PORT)),
-            Duration::from_millis(200),
-        ) {
-            drop(stream);
-            self.note_error(format!(
-                "端口 {SERVICE_PORT} 被另一个 Xpaste 占用：请退出旧版本（菜单栏图标 → 退出）后再开启同步"
-            ));
-            return;
+
+        if !self.discovery_alive.load(Ordering::SeqCst)
+            && !self.discovery_alive.swap(true, Ordering::SeqCst)
+        {
+            let spawned = std::thread::Builder::new()
+                .name("xpaste-lan-discovery".into())
+                .spawn(move || {
+                    struct AliveGuard;
+                    impl Drop for AliveGuard {
+                        fn drop(&mut self) {
+                            global().discovery_alive.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = AliveGuard;
+                    if let Err(err) = discovery_loop() {
+                        crate::clipboard::log_line(&format!("[lan-sync] discovery: {err}"));
+                        global().note_error(err);
+                    }
+                });
+            if spawned.is_err() {
+                self.discovery_alive.store(false, Ordering::SeqCst);
+            }
         }
-        if self.started.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.inner.lock().unwrap().last_error.clear();
-        // 两个线程都活到进程结束：一个守 TCP，一个喊话 + 收话。
-        std::thread::Builder::new()
-            .name("xpaste-lan-server".into())
-            .spawn(move || {
-                if let Err(err) = serve_loop() {
-                    eprintln!("[lan-sync] {err}");
-                    global().note_error(err);
-                }
-            })
-            .ok();
-        std::thread::Builder::new()
-            .name("xpaste-lan-discovery".into())
-            .spawn(move || {
-                if let Err(err) = discovery_loop() {
-                    eprintln!("[lan-sync] {err}");
-                    global().note_error(err);
-                }
-            })
-            .ok();
     }
 }
 
-/// 进程级单例：线程里要访问状态，避免把 `State` 传进裸线程。
 static GLOBAL: OnceLock<&'static LanSync> = OnceLock::new();
 
 pub fn global() -> &'static LanSync {
@@ -509,13 +591,10 @@ pub fn global() -> &'static LanSync {
 
 impl Inner {
     fn prune(&mut self) {
-        // 手动登记的地址不按 TTL 淘汰：它存在的意义就是"广播收不到时也能连"，
-        // 如果它自己也被广播的节奏决定生死，这条保底路径就形同虚设。
         self.peers
             .retain(|_, peer| peer.manual || peer.last_seen.elapsed() < PEER_TTL);
     }
 
-    /// 手动登记的设备地址：宣告也要单播给它们，让对端反向认识我们。
     fn manual_addrs(&self) -> Vec<SocketAddr> {
         self.peers
             .iter()
@@ -526,70 +605,94 @@ impl Inner {
 
     fn push_inbox(&mut self, items: Vec<LanRecord>) {
         for item in items {
-            self.inbox_bytes += item.ct.len();
-            self.inbox.push(item);
+            self.inbox_bytes += item.approx_bytes();
+            self.inbox.push_back(item);
         }
         while self.inbox.len() > INBOX_MAX_RECORDS {
-            if let Some(old) = self.inbox.first() {
-                let size = old.ct.len();
-                self.inbox.remove(0);
-                self.inbox_bytes = self.inbox_bytes.saturating_sub(size);
+            if let Some(old) = self.inbox.pop_front() {
+                self.inbox_bytes = self.inbox_bytes.saturating_sub(old.approx_bytes());
             } else {
                 break;
             }
         }
-        while self.inbox_bytes > INBOX_MAX_BYTES && !self.inbox.is_empty() {
-            let old = self.inbox.remove(0);
-            self.inbox_bytes = self.inbox_bytes.saturating_sub(old.ct.len());
+        while self.inbox_bytes > INBOX_MAX_BYTES {
+            if let Some(old) = self.inbox.pop_front() {
+                self.inbox_bytes = self.inbox_bytes.saturating_sub(old.approx_bytes());
+            } else {
+                break;
+            }
         }
     }
 }
 
 // ── TCP 接收 ──────────────────────────────────────────────────
 
+struct ConnGuard;
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        global().active_conns.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn serve_loop() -> Result<(), String> {
     let listener = bind_listener(SERVICE_PORT)?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|err| format!("设置非阻塞失败：{err}"))?;
 
     loop {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                std::thread::spawn(move || handle_conn(stream));
+                let current = global().active_conns.fetch_add(1, Ordering::SeqCst);
+                if current >= MAX_CONCURRENT_CONNS {
+                    global().active_conns.fetch_sub(1, Ordering::SeqCst);
+                    reply(&stream, false, 0);
+                    continue;
+                }
+                let _ = stream.set_read_timeout(Some(PUBLISH_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(PUBLISH_IO_TIMEOUT));
+                if std::thread::Builder::new()
+                    .name("xpaste-lan-conn".into())
+                    .spawn(move || {
+                        let _guard = ConnGuard;
+                        handle_conn(stream);
+                    })
+                    .is_err()
+                {
+                    global().active_conns.fetch_sub(1, Ordering::SeqCst);
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
 }
 
 fn handle_conn(stream: TcpStream) {
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(clone) => clone,
-        Err(_) => return,
-    });
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return;
-    }
-    let Ok(packet) = serde_json::from_str::<Packet>(&line) else {
-        reply(&stream, false, 0);
+    let Ok(clone) = stream.try_clone() else {
         return;
     };
-    if packet.op != "push" {
+    // 严格限制单行读取上限（MAX_TCP_FRAME_BYTES），防止恶意无换行字节流打爆内存
+    let mut reader = BufReader::new(clone.take(MAX_TCP_FRAME_BYTES + 1));
+    let mut line = String::new();
+    let Ok(bytes_read) = reader.read_line(&mut line) else {
+        return;
+    };
+    if bytes_read == 0 || (bytes_read as u64) > MAX_TCP_FRAME_BYTES {
         reply(&stream, false, 0);
         return;
     }
 
-    let mut inner = global().inner.lock().unwrap();
-    // 房间对不上就直接拒绝：同网段的陌生设备不该往我们的列表里写东西
-    if inner.room.is_empty() || packet.room != inner.room {
+    let Ok(packet) = serde_json::from_str::<Packet>(&line) else {
+        reply(&stream, false, 0);
+        return;
+    };
+    if packet.op != "push" || packet.items.len() > MAX_ITEMS_PER_PACKET {
+        reply(&stream, false, 0);
+        return;
+    }
+
+    let mut inner = lock_inner(global());
+    if inner.room.is_empty()
+        || packet.room != inner.room
+        || !verify_packet_mac(&inner.auth_key, &packet)
+    {
         drop(inner);
         reply(&stream, false, 0);
         return;
@@ -601,7 +704,8 @@ fn handle_conn(stream: TcpStream) {
 }
 
 fn reply(stream: &TcpStream, ok: bool, count: usize) {
-    let payload = serde_json::to_string(&Reply { ok, count }).unwrap_or_else(|_| "{\"ok\":false}".into());
+    let payload = serde_json::to_string(&Reply { ok, count })
+        .unwrap_or_else(|_| "{\"ok\":false}".into());
     let mut writer = stream;
     let _ = writer.write_all(payload.as_bytes());
     let _ = writer.write_all(b"\n");
@@ -609,42 +713,45 @@ fn reply(stream: &TcpStream, ok: bool, count: usize) {
 }
 
 fn send_line(addr: SocketAddr, line: &str) -> Result<bool, String> {
-    send_line_with(addr, line, PROBE_CONNECT_TIMEOUT)
+    send_line_with(addr, line, PROBE_CONNECT_TIMEOUT, PROBE_IO_TIMEOUT)
 }
 
 fn send_line_with(
     addr: SocketAddr,
     line: &str,
     connect_timeout: Duration,
+    io_timeout: Duration,
 ) -> Result<bool, String> {
-    let target = addr;
-    let mut stream = TcpStream::connect_timeout(&target, connect_timeout)
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|err| format!("连接失败：{err}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     stream
-        .write_all(format!("{line}\n").as_bytes())
+        .write_all(line.as_bytes())
+        .map_err(|err| format!("发送失败：{err}"))?;
+    stream
+        .write_all(b"\n")
         .map_err(|err| format!("发送失败：{err}"))?;
     stream.flush().ok();
 
     let mut response = String::new();
-    let mut reader = BufReader::new(stream);
-    if reader.read_line(&mut response).is_err() {
-        return Ok(false);
-    }
+    let mut reader = BufReader::new(stream.take(4096));
+    // 读取超时或断连明确返回 Err，让外层触发重试而不是误报「同步码不一致」
+    reader
+        .read_line(&mut response)
+        .map_err(|err| format!("读取响应超时或连接中断：{err}"))?;
     match serde_json::from_str::<Reply>(&response) {
         Ok(reply) => Ok(reply.ok),
-        Err(_) => Ok(false),
+        Err(err) => Err(format!("响应格式异常：{err}")),
     }
 }
 
 fn bind_listener(port: u16) -> Result<TcpListener, String> {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
         .map_err(|err| format!("创建套接字失败：{err}"))?;
-    // 只开 SO_REUSEADDR（重启时不必等 TIME_WAIT），刻意不开 SO_REUSEPORT：
-    // 一旦允许两个实例同时监听，内核会把连接分给别的实例——旧版本还在菜单栏
-    // 里跑着时，推过去的数据就被那个"不认识当前房间"的进程静默拒绝，
-    // 表现正是"发现了设备却一条也同步不过去"。
+    // 仅在 Unix 上设置 SO_REUSEADDR（允许 TIME_WAIT 重绑但不允许双活）；
+    // Windows 的 SO_REUSEADDR 会允许第二个进程劫持同端口，因此 Windows 下必须独占绑定。
+    #[cfg(unix)]
     socket
         .set_reuse_address(true)
         .map_err(|err| format!("设置端口复用失败：{err}"))?;
@@ -659,24 +766,37 @@ fn bind_listener(port: u16) -> Result<TcpListener, String> {
 
 // ── UDP 发现 ──────────────────────────────────────────────────
 
-/// 这个地址是不是本机自己的。
-///
-/// 回环地址直接算本机；其余按网卡地址比对——同机多实例发出的广播会带上网卡 IP
-/// （macOS 的同机广播不回环到监听端，但显式单播和组播回环会），两者都要挡住。
-fn is_local_ip(ip: std::net::IpAddr) -> bool {
+struct LocalIpCache {
+    ips: Vec<IpAddr>,
+    refreshed_at: Instant,
+}
+
+static LOCAL_IP_CACHE: OnceLock<Mutex<Option<LocalIpCache>>> = OnceLock::new();
+
+fn is_local_ip(ip: IpAddr) -> bool {
     if ip.is_loopback() {
         return true;
     }
-    if_addrs::get_if_addrs()
-        .map(|interfaces| interfaces.into_iter().any(|iface| iface.ip() == ip))
+    let cache = LOCAL_IP_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = guard
+        .as_ref()
+        .is_some_and(|c| c.refreshed_at.elapsed() < LOCAL_IPS_CACHE_TTL);
+    if !fresh {
+        let ips = if_addrs::get_if_addrs()
+            .map(|ifaces| ifaces.into_iter().map(|iface| iface.ip()).collect())
+            .unwrap_or_default();
+        *guard = Some(LocalIpCache {
+            ips,
+            refreshed_at: Instant::now(),
+        });
+    }
+    guard
+        .as_ref()
+        .map(|c| c.ips.contains(&ip))
         .unwrap_or(false)
 }
 
-/// 宣告要发往的地址。
-///
-/// 优先按网卡逐个发子网广播（`192.168.1.255:47831`），这条路在家用 Wi-Fi、
-/// 公司有线网、虚拟机的 NAT 网段里都成立；组播和受限广播只是顺带试一下，
-/// 失败也无所谓——它们只是让发现更快，不是唯一手段。
 fn announce_targets() -> Vec<SocketAddr> {
     let mut targets = Vec::new();
     if let Ok(interfaces) = if_addrs::get_if_addrs() {
@@ -698,16 +818,16 @@ fn announce_targets() -> Vec<SocketAddr> {
     targets
 }
 
-/// 解析用户手填的对端地址。
-///
-/// 允许 `192.168.1.8`（端口默认给 SERVICE_PORT）和 `192.168.1.8:47832` 两种写法，
-/// 端口写错的情况也留着——总比"格式不对"让人无从下手好。
+/// 仅接受 IPv4（`192.168.1.8` 或 `192.168.1.8:47832`），与 IPv4 监听套接字一致。
 fn parse_peer_addr(raw: &str) -> Result<SocketAddr, String> {
     let text = raw.trim();
     if text.is_empty() {
         return Err("请填写对方的 IP 地址".to_string());
     }
     if let Ok(addr) = text.parse::<SocketAddr>() {
+        if !addr.is_ipv4() {
+            return Err("暂仅支持 IPv4 地址（例如 192.168.1.8）".to_string());
+        }
         return Ok(addr);
     }
     match text.parse::<Ipv4Addr>() {
@@ -716,7 +836,6 @@ fn parse_peer_addr(raw: &str) -> Result<SocketAddr, String> {
     }
 }
 
-/// 本机在局域网里的 IPv4 地址（对方要填的就是这个）。
 fn local_addresses() -> Vec<String> {
     let mut list = Vec::new();
     if let Ok(interfaces) = if_addrs::get_if_addrs() {
@@ -739,14 +858,13 @@ fn local_addresses() -> Vec<String> {
 fn discovery_loop() -> Result<(), String> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|err| format!("创建发现套接字失败：{err}"))?;
+    #[cfg(unix)]
     socket
         .set_reuse_address(true)
         .map_err(|err| format!("设置端口复用失败：{err}"))?;
     socket
         .bind(&SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT)).into())
         .map_err(|_err| format!("发现端口 {DISCOVERY_PORT} 被占用，可能还有另一个 Xpaste 在运行"))?;
-    // 组播在部分网络（虚拟机、关掉 IGMP 的 AP）会直接 "No route to host"，
-    // 所以它能加入就加入，发不出去也不影响：真正的发现靠下面的子网广播。
     let _ = socket.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED);
     let _ = socket.set_multicast_loop_v4(true);
     let _ = socket.set_multicast_ttl_v4(1);
@@ -762,32 +880,32 @@ fn discovery_loop() -> Result<(), String> {
     let mut buf = [0u8; 8192];
 
     loop {
-        // 该喊话了：把自己的房间号与本机端口广播出去
         if last_announce.elapsed() >= ANNOUNCE_INTERVAL {
-            let payload = {
-                let inner = global().inner.lock().unwrap();
+            let (payload, manual_addrs) = {
+                let inner = lock_inner(global());
                 if inner.room.is_empty() {
-                    None
+                    (None, Vec::new())
                 } else {
-                    serde_json::to_string(&Packet {
-                        op: "announce".to_string(),
-                        room: inner.room.clone(),
-                        device: inner.device.clone(),
-                        port: SERVICE_PORT,
-                        iid: inner.iid.clone(),
-                        items: Vec::new(),
-                    })
-                    .ok()
+                    let pkt = build_signed_packet(
+                        "announce",
+                        inner.room.clone(),
+                        &inner.auth_key,
+                        inner.device.clone(),
+                        inner.iid.clone(),
+                        Vec::new(),
+                    );
+                    (serde_json::to_string(&pkt).ok(), inner.manual_addrs())
                 }
             };
             if let Some(payload) = payload {
                 for target in announce_targets() {
                     let _ = udp.send_to(payload.as_bytes(), target);
                 }
-                // 手动登记的设备再单播一份：跨网段/AP 隔离时广播出不去，
-                // 但单播只要路由能通就能到，让对端也能反向发现我们。
-                for peer in global().inner.lock().unwrap().manual_addrs() {
-                    let _ = udp.send_to(payload.as_bytes(), SocketAddr::new(peer.ip(), DISCOVERY_PORT));
+                for peer in manual_addrs {
+                    let _ = udp.send_to(
+                        payload.as_bytes(),
+                        SocketAddr::new(peer.ip(), DISCOVERY_PORT),
+                    );
                 }
             }
             last_announce = Instant::now();
@@ -801,36 +919,43 @@ fn discovery_loop() -> Result<(), String> {
                 let Ok(packet) = serde_json::from_slice::<Packet>(&buf[..size]) else {
                     continue;
                 };
-                if packet.op != "announce" || packet.port == 0 {
+                // 自动发现严格限定端口为 SERVICE_PORT，防止攻击者诱导 Xpaste 扫描内网任意端口
+                if packet.op != "announce" || packet.port != SERVICE_PORT {
                     continue;
                 }
-
-                // 同一台机器上可能同时跑着多个实例（开发版和正式版、或者旧包没退），
-                // 它们会互相收到对方的宣告。不挡掉的话界面会显示"发现 1 台设备"，
-                // 实际对端就是自己——收发永远是 0 条，看起来像同步坏了。
                 if is_local_ip(from.ip()) {
                     continue;
                 }
 
-                let mut inner = global().inner.lock().unwrap();
-                if inner.room.is_empty() || packet.room != inner.room || packet.iid == inner.iid {
+                let mut inner = lock_inner(global());
+                if inner.room.is_empty()
+                    || packet.room != inner.room
+                    || packet.iid == inner.iid
+                    || !verify_packet_mac(&inner.auth_key, &packet)
+                {
                     continue;
                 }
-                let addr = SocketAddr::new(from.ip(), packet.port).to_string();
+
+                let addr = SocketAddr::new(from.ip(), SERVICE_PORT).to_string();
                 let is_new = !inner.peers.contains_key(&addr);
-                // 之前手动填过同一台设备：保留 manual 标记，免得下一轮被 TTL 清掉
-                let manual = inner.peers.get(&addr).map(|peer| peer.manual).unwrap_or(false);
+                if is_new && inner.peers.len() >= MAX_PEERS {
+                    inner.prune();
+                    if inner.peers.len() >= MAX_PEERS {
+                        continue;
+                    }
+                }
+                let manual = inner.peers.get(&addr).map(|p| p.manual).unwrap_or(false);
                 let device = if packet.device.is_empty() {
                     inner
                         .peers
                         .get(&addr)
-                        .map(|peer| peer.device.clone())
+                        .map(|p| p.device.clone())
                         .unwrap_or_default()
                 } else {
-                    packet.device.clone()
+                    packet.device.chars().take(48).collect()
                 };
                 inner.peers.insert(
-                    addr.clone(),
+                    addr,
                     Peer {
                         device,
                         last_seen: Instant::now(),
@@ -838,25 +963,24 @@ fn discovery_loop() -> Result<(), String> {
                     },
                 );
                 inner.prune();
+
+                let reply_payload = if is_new {
+                    let pkt = build_signed_packet(
+                        "announce",
+                        inner.room.clone(),
+                        &inner.auth_key,
+                        inner.device.clone(),
+                        inner.iid.clone(),
+                        Vec::new(),
+                    );
+                    serde_json::to_string(&pkt).ok()
+                } else {
+                    None
+                };
                 drop(inner);
 
-                // 新邻居：回一个单播宣告，对方下一轮不用再等 3 秒
-                if is_new {
-                    let payload = {
-                        let inner = global().inner.lock().unwrap();
-                        serde_json::to_string(&Packet {
-                            op: "announce".to_string(),
-                            room: inner.room.clone(),
-                            device: inner.device.clone(),
-                            port: SERVICE_PORT,
-                            iid: inner.iid.clone(),
-                            items: Vec::new(),
-                        })
-                        .ok()
-                    };
-                    if let Some(payload) = payload {
-                        let _ = udp.send_to(payload.as_bytes(), from);
-                    }
+                if let Some(payload) = reply_payload {
+                    let _ = udp.send_to(payload.as_bytes(), from);
                 }
             }
             Err(err)
@@ -867,90 +991,93 @@ fn discovery_loop() -> Result<(), String> {
     }
 }
 
-// ── Tauri 命令 ────────────────────────────────────────────────
+// ── Tauri 命令（网络/阻塞操作全部 async + spawn_blocking，不卡主线程）────────
 
-/// 开启/更新局域网同步的房间。重复调用只更新房间号，不会重启监听。
 #[tauri::command]
-pub fn lan_sync_configure(room: String, device: String) -> Result<(), String> {
+pub async fn lan_sync_configure(
+    room: String,
+    device: String,
+    auth_key: Option<String>,
+) -> Result<(), String> {
     let room = room.trim().to_string();
     if room.is_empty() {
         return Err("房间号为空".to_string());
     }
-    global().configure(&room, &device)
+    tokio::task::spawn_blocking(move || global().configure(&room, &device, auth_key.as_deref()))
+        .await
+        .map_err(|err| format!("局域网配置线程异常：{err}"))?
 }
 
-/// 关闭局域网同步：清掉邻居和收件箱，正在传输的连接会自然结束。
 #[tauri::command]
 pub fn lan_sync_stop() {
     global().stop();
 }
 
-/// 当前在线的同房间设备。
 #[tauri::command]
 pub fn lan_sync_peers() -> Vec<LanPeer> {
     global().peers()
 }
 
-/// 把密文记录推给邻居，返回接收成功的设备数。
 #[tauri::command]
-pub fn lan_sync_publish(items: Vec<LanRecord>) -> Result<usize, String> {
-    global().publish(items)
+pub async fn lan_sync_publish(
+    items: Vec<LanRecord>,
+    target_addrs: Option<Vec<String>>,
+) -> Result<PublishResult, String> {
+    tokio::task::spawn_blocking(move || global().publish_to(items, target_addrs))
+        .await
+        .map_err(|err| format!("局域网推送线程异常：{err}"))?
 }
 
-/// 取走收件箱里对端推来的密文记录。
 #[tauri::command]
 pub fn lan_sync_take() -> Vec<LanRecord> {
     global().take()
 }
 
-/// 待处理条数：前端判断要不要立刻跑一轮。
-#[tauri::command]
-pub fn lan_sync_pending() -> usize {
-    global().pending()
-}
-
-/// 最近一次传输失败的原因（空字符串表示正常）。
 #[tauri::command]
 pub fn lan_sync_error() -> String {
     global().last_error()
 }
 
-/// 探测每个邻居的传输端口，返回逐个结果。
 #[tauri::command]
-pub fn lan_sync_probe() -> Vec<PeerProbe> {
-    global().probe()
+pub async fn lan_sync_probe() -> Vec<PeerProbe> {
+    tokio::task::spawn_blocking(|| global().probe())
+        .await
+        .unwrap_or_default()
 }
 
-/// 手动登记一台设备（广播发现不到时的保底路径）。返回规范化后的 `ip:port`。
 #[tauri::command]
 pub fn lan_sync_add_peer(addr: String) -> Result<String, String> {
     global().add_peer(&addr)
 }
 
-/// 撤销一条手动登记。
 #[tauri::command]
 pub fn lan_sync_remove_peer(addr: String) -> bool {
     global().remove_peer(&addr)
 }
 
-/// 本机在局域网里的地址列表，界面上显示出来方便对方手填。
 #[tauri::command]
 pub fn lan_sync_local_addrs() -> Vec<String> {
     local_addresses()
 }
 
-/// 一键体检。
 #[tauri::command]
-pub fn lan_sync_diagnose() -> LanDiagnosis {
-    global().diagnose()
+pub async fn lan_sync_diagnose() -> LanDiagnosis {
+    tokio::task::spawn_blocking(|| global().diagnose())
+        .await
+        .unwrap_or_else(|_| LanDiagnosis {
+            started: false,
+            room_configured: false,
+            device: String::new(),
+            service_port: SERVICE_PORT,
+            discovery_port: DISCOVERY_PORT,
+            local_addrs: Vec::new(),
+            last_error: "诊断线程异常".to_string(),
+            peers: Vec::new(),
+            inbox: 0,
+        })
 }
 
-/// 本机设备名，供同步记录打上"来自哪台电脑"的标签。
-///
-/// 优先用系统主机名（两台 Mac 默认都叫 "Mac" 就分不清了），拿不到再退回
-/// 平台名。不改主机名的话它是稳定的，用来做标识正合适。
-#[tauri::command]
-pub fn device_label() -> String {
+fn read_device_label_sync() -> String {
     let raw = std::env::var("COMPUTERNAME")
         .ok()
         .filter(|name| !name.trim().is_empty())
@@ -977,11 +1104,17 @@ pub fn device_label() -> String {
     }
 }
 
+#[tauri::command]
+pub async fn device_label() -> String {
+    tokio::task::spawn_blocking(read_device_label_sync)
+        .await
+        .unwrap_or_else(|_| "Device".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 诊断结果直接喂给前端，字段名对不上就是"点检查没反应"。
     #[test]
     fn diagnosis_serializes_camel_case() {
         let diagnosis = LanDiagnosis {
@@ -1011,22 +1144,18 @@ mod tests {
         assert!(json.contains("\"manual\":true"), "{json}");
     }
 
-    /// 收端解析与回包的协议自测：同一房间收下、不同房间拒绝。
-    ///
-    /// 这条链路一旦破了，界面表现就是"发现了设备但一条也传不过去"，
-    /// 和用户报的现象完全一样，所以必须有测试盯着。
-    /// 用随机端口而不是 SERVICE_PORT，避免和正在运行的实例抢端口。
     #[test]
-    fn push_respects_room() {
-        global().configure("room-a", "Tester").unwrap();
+    fn push_respects_room_and_hmac() {
+        let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let key_bytes = hex::decode(key_hex).unwrap();
+        global().configure("room-a", "Tester", Some(key_hex)).unwrap();
+        let _ = global().take();
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("绑定随机端口");
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            for stream in listener.incoming().take(2) {
-                if let Ok(stream) = stream {
-                    handle_conn(stream);
-                }
+            for stream in listener.incoming().take(3).flatten() {
+                handle_conn(stream);
             }
         });
 
@@ -1038,45 +1167,56 @@ mod tests {
             ts: now_ms(),
         };
 
-        let foreign = serde_json::to_string(&Packet {
-            op: "push".to_string(),
-            room: "room-b".to_string(),
-            device: "Other".to_string(),
-            port: SERVICE_PORT,
-            iid: String::new(),
-            items: vec![record.clone()],
-        })
+        // 1. 房间不一致被拒
+        let foreign = serde_json::to_string(&build_signed_packet(
+            "push",
+            "room-b".to_string(),
+            &key_bytes,
+            "Other".to_string(),
+            String::new(),
+            vec![record.clone()],
+        ))
         .unwrap();
-        assert_eq!(
-            send_line(addr, &foreign),
-            Ok(false),
-            "房间不一致的记录必须被拒绝"
-        );
+        assert_eq!(send_line(addr, &foreign), Ok(false));
 
-        let same = serde_json::to_string(&Packet {
+        // 2. 同房间但无有效 MAC 被拒（防局域网嗅探 roomId 伪造推送）
+        let unsigned = serde_json::to_string(&Packet {
             op: "push".to_string(),
             room: "room-a".to_string(),
-            device: "Other".to_string(),
+            device: "Attacker".to_string(),
             port: SERVICE_PORT,
             iid: String::new(),
+            ts: now_ms(),
+            mac: String::new(),
             items: vec![record.clone()],
         })
         .unwrap();
-        assert_eq!(send_line(addr, &same), Ok(true), "同房间的记录必须被接收");
+        assert_eq!(send_line(addr, &unsigned), Ok(false));
+
+        // 3. 同房间 + 合法 HMAC 被接收
+        let signed = serde_json::to_string(&build_signed_packet(
+            "push",
+            "room-a".to_string(),
+            &key_bytes,
+            "Other".to_string(),
+            String::new(),
+            vec![record],
+        ))
+        .unwrap();
+        assert_eq!(send_line(addr, &signed), Ok(true));
 
         let taken = global().take();
-        assert_eq!(taken.len(), 1, "收件箱里应当正好有一条");
+        assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].id, "r1");
     }
 
     #[test]
     fn device_label_is_not_empty() {
-        assert!(!device_label().trim().is_empty());
+        assert!(!read_device_label_sync().trim().is_empty());
     }
 
-    /// 手填地址是"广播被拦"时的唯一保底路径，解析错一次就等于同步不了。
     #[test]
-    fn parse_peer_addr_accepts_both_forms() {
+    fn parse_peer_addr_accepts_ipv4_and_rejects_ipv6() {
         assert_eq!(
             parse_peer_addr(" 192.168.1.8 ").unwrap().to_string(),
             format!("192.168.1.8:{SERVICE_PORT}")
@@ -1087,9 +1227,9 @@ mod tests {
         );
         assert!(parse_peer_addr("").is_err());
         assert!(parse_peer_addr("mac-mini.local").is_err());
+        assert!(parse_peer_addr("[::1]:47832").is_err());
     }
 
-    /// 手动登记的地址不能被 TTL 淘汰：它本来就是给"收不到广播"的场景兜底的。
     #[test]
     fn manual_peer_survives_prune() {
         let mut inner = Inner::default();
@@ -1097,7 +1237,6 @@ mod tests {
             "192.168.1.9:47832".to_string(),
             Peer {
                 device: String::new(),
-                // 超过 PEER_TTL，模拟它没有在广播
                 last_seen: Instant::now() - PEER_TTL - Duration::from_secs(1),
                 manual: true,
             },

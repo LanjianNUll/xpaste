@@ -236,11 +236,11 @@ function matrixParticle(index: number, columns: number, scale: number): Particle
 function buildParticles(
   effect: AmbientEffectId,
   density: AmbientDensity,
-  width: number
+  width: number,
+  height: number
 ): Particle[] {
   if (effect === "none") return [];
 
-  const height = window.innerHeight;
   // 弹窗只有 360 宽，粒子按比例缩一点，否则一颗花瓣就占了半屏
   const sizeScale = Math.min(1, Math.max(0.8, width / 1280));
   const areaFactor = Math.min(1.25, Math.max(0.55, Math.sqrt((width * height) / (1280 * 800))));
@@ -248,7 +248,6 @@ function buildParticles(
   const list: Particle[] = [];
 
   if (effect === "matrix") {
-    // 列宽固定 52px：弹窗约 7 列、主窗口 20 多列
     const columns = Math.max(4, Math.min(34, Math.round(width / 52)));
     const count = Math.max(4, Math.round(columns * 0.9 * DENSITY_FACTOR[density]));
     for (let i = 0; i < count; i += 1) {
@@ -274,39 +273,53 @@ function buildParticles(
   return list;
 }
 
-const state = ref<ThemeState>(loadThemeState());
+const initialState = loadThemeState();
+const effect = ref<AmbientEffectId>(resolveAmbientEffect(initialState));
+const density = ref<AmbientDensity>(initialState.effectDensity);
 const width = ref(window.innerWidth);
+const height = ref(window.innerHeight);
+const isPageHidden = ref(document.hidden);
 
-const effect = computed(() => resolveAmbientEffect(state.value));
-
-const particles = computed(() =>
-  buildParticles(effect.value, state.value.effectDensity, width.value)
-);
+// 仅在动效类型、密度或窗口尺寸桶变化时重建粒子，切浅/深色不再重置粒子位置
+const particles = computed(() => {
+  if (isPageHidden.value) return [];
+  return buildParticles(effect.value, density.value, width.value, height.value);
+});
 
 let unsubscribe: (() => void) | null = null;
 let resizeTimer: number | null = null;
 
 function handleResize(): void {
   if (resizeTimer != null) window.clearTimeout(resizeTimer);
-  // 防抖：拖动窗口时不要每帧重建整批粒子，否则动画会不停从头开始
   resizeTimer = window.setTimeout(() => {
     resizeTimer = null;
-    if (Math.abs(window.innerWidth - width.value) > 8) {
+    if (
+      Math.abs(window.innerWidth - width.value) > 16 ||
+      Math.abs(window.innerHeight - height.value) > 16
+    ) {
       width.value = window.innerWidth;
+      height.value = window.innerHeight;
     }
   }, 260);
 }
 
+function handleVisibilityChange(): void {
+  isPageHidden.value = document.hidden;
+}
+
 onMounted(() => {
-  unsubscribe = subscribeThemeApplied((next) => {
-    state.value = next;
+  unsubscribe = subscribeThemeApplied((next: ThemeState) => {
+    effect.value = resolveAmbientEffect(next);
+    density.value = next.effectDensity;
   });
   window.addEventListener("resize", handleResize);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
 });
 
 onBeforeUnmount(() => {
   unsubscribe?.();
   window.removeEventListener("resize", handleResize);
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
   if (resizeTimer != null) window.clearTimeout(resizeTimer);
 });
 </script>
@@ -315,8 +328,9 @@ onBeforeUnmount(() => {
   <div class="skin-backdrop" aria-hidden="true"></div>
   <div
     class="ambient-layer"
+    :class="{ 'is-paused': isPageHidden }"
     :data-effect="effect"
-    :data-density="state.effectDensity"
+    :data-density="density"
     aria-hidden="true"
   >
     <div class="ambient-glow"></div>

@@ -5,6 +5,9 @@ pub struct TextClassification {
     pub file_path: Option<String>,
 }
 
+const MAX_PATH_CANDIDATE_LEN: usize = 1024;
+const MAX_URL_CANDIDATE_LEN: usize = 4096;
+
 pub fn classify_text(input: &str) -> TextClassification {
     let trimmed = input.trim();
     if let Some(color) = detect_color(trimmed) {
@@ -17,8 +20,11 @@ pub fn classify_text(input: &str) -> TextClassification {
     }
 
     if looks_like_file_path(trimmed) {
-        // 路径指向目录时归为"文件夹"，与 HDROP 捕获的分类保持一致，避免重复入库。
-        let category = if std::path::Path::new(trimmed).is_dir() {
+        // UNC 路径（\\server\share）绝不调用 is_dir()：Windows 下会触发对外 SMB/WebDAV
+        // 请求，导致 NTLMv2 凭据外泄以及网络不通时 15~45 秒同步卡死。
+        let category = if is_unc_path(trimmed) {
+            "file"
+        } else if std::path::Path::new(trimmed).is_dir() {
             "folder"
         } else {
             "file"
@@ -31,7 +37,6 @@ pub fn classify_text(input: &str) -> TextClassification {
         };
     }
 
-    // 检测链接类型
     if looks_like_url(trimmed) {
         return TextClassification {
             format: "text".to_string(),
@@ -49,26 +54,68 @@ pub fn classify_text(input: &str) -> TextClassification {
     }
 }
 
+pub fn is_unc_path(text: &str) -> bool {
+    text.trim().starts_with("\\\\")
+}
+
 pub fn looks_like_url(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    // 支持 http://、https://、www. 开头的链接
-    lower.starts_with("http://") || 
-    lower.starts_with("https://") || 
-    lower.starts_with("www.")
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_URL_CANDIDATE_LEN
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")
 }
 
 pub fn looks_like_file_path(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.starts_with("\\\\") {
-        return true;
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PATH_CANDIDATE_LEN
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+    {
+        return false;
     }
+
+    // Windows UNC 路径：\\server\share...
+    if let Some(rest) = trimmed.strip_prefix("\\\\") {
+        let mut parts = rest.split('\\');
+        let host = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        return !host.is_empty() && !share.is_empty();
+    }
+
+    // Windows 盘符路径：C:\... 或 C:/...
     if trimmed.len() >= 3 {
         let bytes = trimmed.as_bytes();
-        if bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        if bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
             return true;
         }
     }
-    trimmed.starts_with('/')
+
+    // POSIX 绝对路径：排除 // 注释、/* 块注释、裸 "/" 及常见 API 相对路径误判（Windows 下不按 POSIX 路径判）
+    #[cfg(not(target_os = "windows"))]
+    {
+        if trimmed.starts_with('/')
+            && trimmed.len() > 1
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with("/*")
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 pub fn detect_color(text: &str) -> Option<String> {
@@ -84,17 +131,44 @@ pub fn detect_color(text: &str) -> Option<String> {
     None
 }
 
-#[allow(dead_code)]
-pub fn strip_html(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => output.push(ch),
-            _ => {}
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_code_comments_and_multiline_as_paths() {
+        assert!(!looks_like_file_path("// comment"));
+        assert!(!looks_like_file_path("/* block comment */"));
+        assert!(!looks_like_file_path("1:/not-a-drive"));
+        assert!(!looks_like_file_path("C:\\a\\b\nC:\\c\\d"));
+        assert!(!looks_like_file_path("\\\\onlyhost"));
+        assert!(looks_like_file_path("C:\\Users\\demo\\file.txt"));
+        assert!(looks_like_file_path("\\\\fileserver\\share\\doc.pdf"));
     }
-    output
+
+    #[test]
+    fn unc_path_classified_without_blocking_is_dir() {
+        let res = classify_text("\\\\nonexistent.invalid\\share\\secret.txt");
+        assert_eq!(res.format, "file");
+        assert_eq!(res.category, "file");
+        assert_eq!(
+            res.file_path.as_deref(),
+            Some("\\\\nonexistent.invalid\\share\\secret.txt")
+        );
+    }
+
+    #[test]
+    fn classifies_urls_and_colors() {
+        let url = classify_text("https://github.com/LanjianNUll/xpaste");
+        assert_eq!(url.format, "text");
+        assert_eq!(url.category, "link");
+
+        // 多行或含空格的文本不应被当作单个链接
+        let multi = classify_text("https://example.com\nsecond line");
+        assert_eq!(multi.category, "text");
+
+        let color = classify_text("  #0078d4  ");
+        assert_eq!(color.format, "color");
+        assert_eq!(color.color.as_deref(), Some("#0078d4"));
+    }
 }

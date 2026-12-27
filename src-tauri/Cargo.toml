@@ -1,6 +1,6 @@
 [package]
 name = "paste_app"
-version = "2.5.4"
+version = "2.5.5"
 description = "Clipboard history manager"
 authors = ["lanjian"]
 edition = "2021"
@@ -24,9 +24,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio", "macros"] }
 arboard = "3"
-regex = "1"
 image = "0.25"
 base64 = "0.22"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
 tokio = { version = "1", features = ["time"] }
 # 局域网发现/传输：组播成员管理需要 setsockopt，std 没有这层能力
 socket2 = "0.6"
@@ -48,7 +50,8 @@ panic = "abort"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
 
 # ── Windows 专属：低级键盘钩子、剪贴板监听、光标与前台窗口 API ──────────────
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }

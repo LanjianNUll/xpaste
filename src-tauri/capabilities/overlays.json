@@ -1,0 +1,20 @@
+{
+  "identifier": "overlay-capability",
+  "description": "Least-privilege permissions for popup, editor, and capture overlay windows.",
+  "windows": [
+    "popup",
+    "editor",
+    "capture"
+  ],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:event:allow-listen",
+    "core:window:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-theme",
+    "core:window:allow-start-dragging"
+  ]
+}

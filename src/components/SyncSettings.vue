@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { ArrowDown, CopyDocument, Refresh, Search, Warning } from "@element-plus/icons-vue";
+import { copySecretText } from "@/services/api";
 import {
   addManualPeer,
   disableSync,
   enableSync,
+  explainLanError,
+  formatSyncCode,
   getStatus,
+  isWeakLegacyCode,
   lanDiagnose,
   lanLocalAddrs,
   loadConfig,
@@ -24,33 +28,26 @@ import {
   type SyncStatus
 } from "@/services/sync";
 
-/**
- * 多设备同步面板。
- *
- * 交互只做三件事：开关、看/抄同步码、手动同步。同步码本身就是账号+密钥，
- * 所以界面上不出现"账号""密码"这类词——用户只需要知道抄走这 6 位数字，
- * 在另一台设备输入进去，两边就开始共享同一份历史。
- */
-
 const config = ref<SyncConfig>(loadConfig());
 const status = ref<SyncStatus>(getStatus());
 const joinInput = ref("");
 const busy = ref(false);
 
-/** 手填对端地址 */
 const peerInput = ref("");
 const peerBusy = ref(false);
 const diagBusy = ref(false);
 const localAddrs = ref<string[]>([]);
 const diagnosisText = ref("");
-/** 高级设置默认收起：第一屏只保留开关、状态、同步码与加入 */
 const advancedOpen = ref(false);
 
-/** 输入时只留数字并自动按 3+3 分组，粘贴带空格的长码也不会被拒 */
+/** 仅当输入为纯数字（及空格/连字符）时按 3+3 分组；粘贴 XP2-/XP1- 高熵同步码原样保留。 */
 watch(joinInput, (value) => {
-  const digits = value.replace(/\D/g, "").slice(0, 6);
-  const formatted = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
-  if (formatted !== value) joinInput.value = formatted;
+  if (!value) return;
+  if (/^[0-9\s-]+$/.test(value)) {
+    const digits = value.replace(/\D/g, "").slice(0, 6);
+    const formatted = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
+    if (formatted !== value) joinInput.value = formatted;
+  }
 });
 
 let unsubscribeStatus: (() => void) | null = null;
@@ -73,20 +70,11 @@ onBeforeUnmount(() => {
   unsubscribeConfig?.();
 });
 
-/** 6 位数字拆成 3+3 展示，口述和核对都更轻松 */
-const formattedCode = computed(() => {
-  const code = config.value.code;
-  if (!code) return "";
-  return `${code.slice(0, 3)} ${code.slice(3)}`;
-});
-
-/** 中继地址只在构建时注入，缺了它就是截图里那条"同步异常" */
+const formattedCode = computed(() => formatSyncCode(config.value.code));
+const isLegacyCode = computed(() => isWeakLegacyCode(config.value.code));
 const relayMissing = computed(() => !config.value.relay);
-
-/** 当前实际走的是哪条通道：手动开了局域网，或者压根没有中继可用 */
 const lanMode = computed(() => config.value.lanOnly || !config.value.relay);
 
-/** 高级项被动过就挂个提示，避免折叠后忘了里面改过什么 */
 const advancedDirty = computed(
   () =>
     config.value.lanOnly ||
@@ -95,24 +83,20 @@ const advancedDirty = computed(
     (config.value.manualPeers?.length ?? 0) > 0
 );
 
-/** 方向前缀：单向模式一定要在状态里写明，否则用户会以为双向都在跑 */
 const modeLabel = computed(() => {
   if (config.value.mode === "send") return "仅发送";
   if (config.value.mode === "receive") return "仅接收";
   return "";
 });
 
-/** 邻居的可读名字：设备名，用来判断"连上的到底是不是那台" */
 const peerLabel = computed(() => {
   const names = status.value.lanPeerNames;
   if (names && names.length > 0) return names.join("、");
   return `${status.value.lanPeers} 台设备`;
 });
 
-/** 发现得到但连不上的设备：和"连上了"必须分开说，否则用户会以为同步在跑 */
 const unreachableText = computed(() => status.value.lanUnreachable?.[0] ?? "");
 
-/** 收到却解不开的条数：通常意味着两台设备的同步码其实不是同一个 */
 const skippedText = computed(() => {
   const skipped = status.value.skipped ?? 0;
   if (!skipped) return "";
@@ -131,7 +115,6 @@ const statusText = computed(() => {
       return "还没发现同房间设备：确认两台连的是同一个 Wi-Fi、同步码一致；自动发现不生效时，到「高级设置」里手动填对方 IP";
     }
     const base = `已发现 ${peerLabel.value}`;
-    // 探测通了才算真连上；只看到广播、TCP 连不上时把原因摆出来
     if (unreachableText.value) {
       return `${prefix}${base}，但连不上：${unreachableText.value}`;
     }
@@ -145,7 +128,6 @@ const statusText = computed(() => {
   return `${prefix}上次同步 ${time} · 收到 ${status.value.lastPulled} 条 · 发出 ${status.value.lastPushed} 条${skippedText.value}`;
 });
 
-/** 状态行是不是"看起来连上、其实不通"：用来换成警示色 */
 const statusWarning = computed(
   () =>
     Boolean(status.value.lastError) ||
@@ -153,15 +135,11 @@ const statusWarning = computed(
     Boolean(status.value.skipped)
 );
 
-/** 手填过的对端地址 */
 const manualPeers = computed(() => config.value.manualPeers ?? []);
-
-/** 本机地址：两台互相填的时候，对方要的就是这一串 */
 const localAddrsText = computed(() =>
   localAddrs.value.length > 0 ? localAddrs.value.join("、") : "未获取到（检查网络连接）"
 );
 
-/** 手动添加一台设备：广播发现不到时的保底路径 */
 async function handleAddPeer() {
   const addr = peerInput.value.trim();
   if (!addr) {
@@ -191,7 +169,6 @@ function handleRemovePeer(addr: string) {
   ElMessage.success(`已移除 ${addr}`);
 }
 
-/** 网络体检：把"到底卡在哪一步"摆出来，别让用户对着 0 条猜 */
 async function handleDiagnose() {
   diagBusy.value = true;
   try {
@@ -221,21 +198,11 @@ async function handleDiagnose() {
       return;
     }
     diagnosisText.value = failed
-      .map((peer) => `${peer.device || peer.addr}：${explainReason(peer.error)}`)
+      .map((peer) => `${peer.device || peer.addr}：${explainLanError(peer.error)}`)
       .join("；");
   } finally {
     diagBusy.value = false;
   }
-}
-
-/** 把 Rust 抛上来的连接错误翻成能照着做的提示 */
-function explainReason(raw: string): string {
-  const text = raw || "";
-  if (/refused|拒绝/i.test(text)) return "对方端口拒绝连接：那台设备可能没在运行、没开启同步，或被防火墙拦截";
-  if (/timed? ?out|超时/i.test(text)) return "连接超时，多半是防火墙或路由器隔离";
-  if (/unreachable|No route|网络不可达/i.test(text)) return "网络不可达，两台不在同一网段";
-  if (/拒绝接收/.test(text)) return "被对方拒绝，两台的同步码不一致";
-  return text || "连接失败";
 }
 
 async function handleToggle(value: boolean) {
@@ -256,7 +223,7 @@ async function handleToggle(value: boolean) {
 async function handleJoin() {
   const normalized = normalizeCode(joinInput.value);
   if (!normalized) {
-    ElMessage.error("同步码应为 6 位数字，例如 123 456");
+    ElMessage.error("同步码格式无效，支持 XP2-... 高熵码或旧版 6 位数字码");
     return;
   }
   busy.value = true;
@@ -275,20 +242,37 @@ async function handleJoin() {
 async function handleCopy() {
   if (!config.value.code) return;
   try {
-    await navigator.clipboard.writeText(config.value.code);
-    ElMessage.success("同步码已复制，别发到公开的地方");
+    await copySecretText(config.value.code);
+    ElMessage.success("同步码已安全复制（不会写入剪贴板历史），切勿公开发布");
   } catch {
-    ElMessage.error("复制失败，请手动选中复制");
+    try {
+      await navigator.clipboard.writeText(config.value.code);
+      ElMessage.success("同步码已复制，切勿发到公开的地方");
+    } catch {
+      ElMessage.error("复制失败，请手动选中复制");
+    }
   }
 }
 
-function handleRotate() {
-  const code = rotateCode();
+async function handleRotate() {
+  try {
+    await ElMessageBox.confirm(
+      "更换同步码会创建全新房间，已配对的其他设备将立刻断开，需要在各设备上重新输入新同步码。确定要换新吗？",
+      "更换同步码",
+      {
+        type: "warning",
+        confirmButtonText: "确认换新",
+        cancelButtonText: "取消"
+      }
+    );
+  } catch {
+    return;
+  }
+  rotateCode();
   config.value = loadConfig();
-  ElMessage.success(`已换成新同步码 ${code}，旧设备需要用新码重新加入`);
+  ElMessage.success("已生成新的高熵同步码，请在其他设备重新加入");
 }
 
-/** 局域网开关：打开后不再依赖公网，同 Wi-Fi 设备直连 */
 function handleLanToggle(value: boolean) {
   config.value = setLanOnly(value);
   ElMessage.success(
@@ -296,7 +280,6 @@ function handleLanToggle(value: boolean) {
   );
 }
 
-/** 同步方向：只发 / 只收 / 双向，切换后立刻跑一轮 */
 function handleModeChange(value: SyncMode) {
   config.value = setSyncMode(value);
   ElMessage.success(
@@ -308,7 +291,6 @@ function handleModeChange(value: SyncMode) {
   );
 }
 
-/** 图片同步开关：默认关闭，打开后回溯 7 天并立刻推一轮 */
 function handleImagesToggle(value: boolean) {
   config.value = setSyncImages(value);
   ElMessage.success(
@@ -333,8 +315,7 @@ async function handleSyncNow() {
       <div class="settings-row-main">
         <div class="settings-row-label">多设备同步</div>
         <div class="settings-row-desc">
-          用同一个 6 位同步码在几台设备间共享剪贴板历史。内容在本机加密后才上传，
-          中继服务看到的只有密文
+          用同一个同步码在多台设备间端到端加密共享剪贴板历史；中继与局域网传输均只见密文
         </div>
       </div>
       <div class="settings-row-control">
@@ -343,7 +324,6 @@ async function handleSyncNow() {
     </div>
 
     <template v-if="config.enabled">
-      <!-- 第一屏只保留主线：状态、同步码；低频选项收进下方「高级设置」 -->
       <div class="settings-row">
         <div class="settings-row-main">
           <div class="settings-row-label">同步状态</div>
@@ -361,14 +341,34 @@ async function handleSyncNow() {
 
       <div class="settings-row">
         <div class="settings-row-main">
-          <div class="settings-row-label">同步码</div>
+          <div class="settings-row-label">
+            同步码
+            <el-tag
+              v-if="isLegacyCode"
+              size="small"
+              type="warning"
+              effect="plain"
+              class="sync-advanced-tag"
+            >
+              旧版 6 位短码
+            </el-tag>
+          </div>
           <div class="settings-row-desc">
-            6 位数字就是配对密码：在另一台设备输入同一串即可配对，泄露后点「换新」重新生成
+            <template v-if="isLegacyCode">
+              当前使用旧版 6 位数字码（兼容老设备），建议所有设备升级后点击「换新」升级为 128 位高熵同步码
+            </template>
+            <template v-else>
+              同步码等同于端到端加密密钥，在另一台设备粘贴即可配对；点击「复制」不会写入剪贴板历史
+            </template>
           </div>
           <div class="sync-self">本机：{{ config.deviceName }}</div>
         </div>
         <div class="settings-row-control">
-          <code class="sync-code sync-code--short">{{ formattedCode }}</code>
+          <code
+            class="sync-code"
+            :class="{ 'sync-code--short': isLegacyCode }"
+            :title="formattedCode"
+          >{{ formattedCode }}</code>
           <el-button :icon="CopyDocument" size="small" @click="handleCopy">复制</el-button>
           <el-button :icon="Refresh" size="small" @click="handleRotate">换新</el-button>
         </div>
@@ -377,9 +377,9 @@ async function handleSyncNow() {
 
     <div v-if="relayMissing && !config.lanOnly" class="settings-row">
       <div class="settings-row-main">
-        <div class="settings-row-label">同步服务未配置</div>
+        <div class="settings-row-label">当前仅启用局域网直连</div>
         <div class="settings-row-desc">
-          当前安装包没有注入中继地址，同步无法连接。请使用官方最新安装包，或自建中继后重新构建
+          当前安装包未内置公网中继地址，已自动走局域网直连模式；同 Wi-Fi 设备可直接互通
         </div>
       </div>
     </div>
@@ -388,22 +388,20 @@ async function handleSyncNow() {
       <div class="settings-row-main">
         <div class="settings-row-label">在另一台设备加入</div>
         <div class="settings-row-desc">
-          在新设备上输入这 6 位数字，它就会和历史合并到同一个房间
+          粘贴另一台设备的同步码（支持新版 XP2 高熵码及旧版 6 位数字码），加入同一个加密房间
         </div>
       </div>
       <div class="settings-row-control">
         <el-input
           v-model="joinInput"
-          placeholder="6 位数字，例如 123 456"
-          inputmode="numeric"
-          style="width: 180px"
+          placeholder="粘贴 XP2-... 或 6 位数字码"
+          style="width: 220px"
           @keyup.enter="handleJoin"
         />
         <el-button type="primary" :loading="busy" @click="handleJoin">加入</el-button>
       </div>
     </div>
 
-    <!-- 低频选项收进折叠区：默认视图只保留开关、状态、同步码与加入 -->
     <div
       v-if="config.enabled"
       class="settings-row sync-advanced-row"
@@ -530,7 +528,6 @@ async function handleSyncNow() {
 </template>
 
 <style scoped>
-/* 本机标识：弱化处理，只在用户想核对“哪台是哪台”时才需要 */
 .sync-self {
   margin-top: 2px;
   font-size: 12px;
@@ -539,16 +536,18 @@ async function handleSyncNow() {
 
 .sync-code {
   display: inline-block;
-  max-width: 260px;
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
-  padding: 4px 10px;
+  white-space: nowrap;
+  padding: 5px 10px;
   border-radius: 6px;
   background: var(--el-fill-color-light);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   letter-spacing: 0.4px;
   vertical-align: middle;
+  user-select: all;
 }
 
 .sync-code--short {
@@ -565,7 +564,6 @@ async function handleSyncNow() {
   vertical-align: -2px;
 }
 
-/* 手填的设备：一行小标签，一眼看清都连了哪些地址 */
 .sync-peers {
   display: flex;
   flex-wrap: wrap;
@@ -573,7 +571,6 @@ async function handleSyncNow() {
   margin-top: 6px;
 }
 
-/* 高级设置折叠行：整行可点，箭头指示展开状态 */
 .sync-advanced-row {
   cursor: pointer;
   user-select: none;

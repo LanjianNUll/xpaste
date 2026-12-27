@@ -10,6 +10,24 @@ pub struct HistoryFilter<'a> {
     pub categories: &'a [String],
 }
 
+/// 转义 SQLite `LIKE` 通配符（`\`, `%`, `_`），配合 `ESCAPE '\'` 使用，
+/// 避免搜索 `50%` 或 `my_var` 命中无关记录。
+pub fn escape_like_pattern(keyword: &str) -> String {
+    let mut escaped = String::with_capacity(keyword.len() + 2);
+    escaped.push('%');
+    for ch in keyword.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
+
 /// 使用数据库分页和过滤，避免将完整历史记录加载到 UI 内存。
 pub async fn query_page(
     pool: &SqlitePool,
@@ -26,7 +44,7 @@ pub async fn query_page(
          FROM clipboard_items WHERE 1 = 1",
     );
     push_filters(&mut builder, filter);
-    builder.push(" ORDER BY created_at DESC LIMIT ");
+    builder.push(" ORDER BY created_at DESC, id DESC LIMIT ");
     builder.push_bind(limit);
     builder.push(" OFFSET ");
     builder.push_bind(offset);
@@ -52,17 +70,17 @@ fn push_filters<'a>(builder: &mut QueryBuilder<'a, Sqlite>, filter: &'a HistoryF
     }
     let keyword = filter.keyword.trim();
     if !keyword.is_empty() {
-        let pattern = format!("%{keyword}%");
+        let pattern = escape_like_pattern(keyword);
         builder
             .push(" AND (text LIKE ")
             .push_bind(pattern.clone())
-            .push(" OR html LIKE ")
+            .push(" ESCAPE '\\' OR html LIKE ")
             .push_bind(pattern.clone())
-            .push(" OR file_path LIKE ")
+            .push(" ESCAPE '\\' OR file_path LIKE ")
             .push_bind(pattern.clone())
-            .push(" OR color LIKE ")
+            .push(" ESCAPE '\\' OR color LIKE ")
             .push_bind(pattern)
-            .push(")");
+            .push(" ESCAPE '\\')");
     }
     push_format_filter(builder, filter.formats);
     push_in_filter(builder, "category", filter.categories);

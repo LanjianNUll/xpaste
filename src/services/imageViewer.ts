@@ -26,7 +26,8 @@ export function openImageViewer(src: string, name?: string) {
   imageViewerVisible.value = true;
 }
 
-/** 关闭全屏预览 */
+/** 关闭全屏预览并释放图片 Base64 引用，避免常驻内存 */
 export function closeImageViewer() {
   imageViewerVisible.value = false;
+  imageViewerSrc.value = "";
 }

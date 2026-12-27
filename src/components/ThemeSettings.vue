@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch, type CSSProperties } from "vue";
 import { ElMessage } from "element-plus";
 import { Check } from "@element-plus/icons-vue";
 import {
@@ -47,8 +47,8 @@ const savedCustomSkin = ref<CustomSkinConfig | null>(null);
 const backdropStyle = ref<BackdropStyle>("photo");
 const effectsEnabled = ref(true);
 const effectDensity = ref<AmbientDensity>("medium");
-/** 当前生效的深浅色，决定皮肤卡片预览用哪套背景 */
-const resolvedDark = ref(resolveTheme(loadThemeState().mode));
+/** 当前生效的深浅色（布尔值），决定皮肤卡片预览用哪套背景 */
+const resolvedDark = ref<boolean>(resolveTheme(loadThemeState().mode) === "dark");
 
 const editorVisible = ref(false);
 const fileInputRef = ref<HTMLInputElement | null>(null);
@@ -80,7 +80,7 @@ function reloadState() {
   backdropStyle.value = state.backdropStyle;
   effectsEnabled.value = state.effectsEnabled;
   effectDensity.value = state.effectDensity;
-  resolvedDark.value = resolveTheme(state.mode);
+  resolvedDark.value = resolveTheme(state.mode) === "dark";
 }
 
 function applyState(state: ThemeState) {
@@ -90,7 +90,7 @@ function applyState(state: ThemeState) {
   backdropStyle.value = state.backdropStyle;
   effectsEnabled.value = state.effectsEnabled;
   effectDensity.value = state.effectDensity;
-  resolvedDark.value = resolveTheme(state.mode);
+  resolvedDark.value = resolveTheme(state.mode) === "dark";
   emit("changed", state);
 }
 
@@ -116,7 +116,7 @@ function modeSwatchStyle(value: ThemeMode) {
  * 皮肤卡片色样：直接复用窗口背景的生成结果（services/scenery.ts），
  * 卡片里看到的风景就是选中后窗口里的风景；经典皮肤没有背景，用面板底色兜底。
  */
-function sceneryStyle(skinIdValue: string, custom?: CustomSkinConfig | null) {
+function sceneryStyle(skinIdValue: string, custom?: CustomSkinConfig | null): CSSProperties {
   const config = custom ?? savedCustomSkin.value;
   const usableConfig = config && (HEX_COLOR.test(config.primary ?? "") || config.backgroundImage);
   if (skinIdValue === "custom" && !usableConfig) {
@@ -130,17 +130,27 @@ function sceneryStyle(skinIdValue: string, custom?: CustomSkinConfig | null) {
   return { backgroundColor: scenery.color, backgroundImage: scenery.image };
 }
 
+/** 缓存内置皮肤与已保存自定义皮肤的预览样式，避免输入名称等无关状态变化时反复重算 PRNG 渐变 */
+const skinSceneryStyles = computed<Record<string, CSSProperties>>(() => {
+  const map: Record<string, CSSProperties> = {};
+  for (const skin of BUILTIN_SKINS) {
+    map[skin.id] = sceneryStyle(skin.id);
+  }
+  map.custom = sceneryStyle("custom", savedCustomSkin.value);
+  return map;
+});
+
 /** 编辑器里的草稿预览：改主色/背景调/背景图时立刻能看到效果 */
-function draftSceneryStyle() {
-  return sceneryStyle("custom", {
+const draftSceneryStyle = computed(() =>
+  sceneryStyle("custom", {
     name: draft.name || "自定义",
     primary: draft.primary,
     tintLight: HEX_COLOR.test(draft.tintLight) ? draft.tintLight : undefined,
     tintDark: HEX_COLOR.test(draft.tintDark) ? draft.tintDark : undefined,
     effect: draft.effect,
     backgroundImage: draft.backgroundImage || undefined
-  });
-}
+  })
+);
 
 /** 自定义皮肤的 localStorage 配额约 5MB，图片数据超过这个量级就存不下了 */
 const BACKGROUND_IMAGE_SIZE_LIMIT = 2600000;
@@ -262,16 +272,21 @@ async function handleSaveCustom() {
     ElMessage.warning("请选择一个有效的主题色");
     return;
   }
-  applyState(await saveCustomSkin({
+  const { state, persisted } = await saveCustomSkin({
     name: draft.name,
     primary: draft.primary,
     tintLight: draft.tintLight || undefined,
     tintDark: draft.tintDark || undefined,
     effect: draft.effect,
     backgroundImage: draft.backgroundImage || undefined
-  }));
+  });
+  applyState(state);
   editorVisible.value = false;
-  ElMessage.success("自定义皮肤已应用");
+  if (persisted) {
+    ElMessage.success("自定义皮肤已应用");
+  } else {
+    ElMessage.warning("背景图超出本地存储配额，仅本次生效，建议换一张体积更小的图片");
+  }
 }
 
 async function handleRemoveCustom() {
@@ -294,7 +309,13 @@ watch(
 let unsubscribeTheme: (() => void) | null = null;
 
 onMounted(() => {
-  unsubscribeTheme = subscribeThemeApplied((_state, dark) => {
+  unsubscribeTheme = subscribeThemeApplied((nextState, dark) => {
+    mode.value = nextState.mode;
+    skinId.value = nextState.skin;
+    savedCustomSkin.value = nextState.customSkin;
+    backdropStyle.value = nextState.backdropStyle;
+    effectsEnabled.value = nextState.effectsEnabled;
+    effectDensity.value = nextState.effectDensity;
     resolvedDark.value = dark;
   });
 });
@@ -306,15 +327,14 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="theme-settings">
-    <!-- 全部主题：深浅色模式与皮肤合在一个网格里，所见即所得 -->
+    <!-- 颜色模式：浅色 / 深色 / 跟随系统独立分组，避免与皮肤选中态混淆 -->
     <section class="settings-block">
       <div class="settings-block-header">
-        <span class="settings-block-title">全部主题</span>
-        <span class="settings-block-hint">缩略图即为窗口实际背景，点击即时切换</span>
+        <span class="settings-block-title">颜色模式</span>
+        <span class="settings-block-hint">可随时与任意皮肤组合</span>
       </div>
 
-      <div class="theme-gallery">
-        <!-- 深浅色模式：纯色块示意，不画风景 -->
+      <div class="theme-gallery theme-gallery--modes">
         <button
           v-for="option in modeOptions"
           :key="option.value"
@@ -325,7 +345,6 @@ onBeforeUnmount(() => {
           @click="handleSelectMode(option.value)"
         >
           <span class="theme-thumb" :style="modeSwatchStyle(option.value)">
-            <!-- 色块上叠一层示意界面，让浅色/深色的对比一眼可辨 -->
             <span
               class="theme-mock"
               :class="option.value === 'dark' ? 'is-dark' : option.value === 'system' ? 'is-auto' : 'is-light'"
@@ -340,7 +359,17 @@ onBeforeUnmount(() => {
           </span>
           <span class="theme-name">{{ option.label }}</span>
         </button>
+      </div>
+    </section>
 
+    <!-- 外观皮肤：缩略图即为窗口实际背景 -->
+    <section class="settings-block">
+      <div class="settings-block-header">
+        <span class="settings-block-title">外观皮肤</span>
+        <span class="settings-block-hint">缩略图即为窗口实际背景，点击即时切换</span>
+      </div>
+
+      <div class="theme-gallery">
         <!-- 内置皮肤：缩略图复用窗口真实背景 -->
         <button
           v-for="skin in BUILTIN_SKINS"
@@ -351,7 +380,7 @@ onBeforeUnmount(() => {
           :title="skin.description"
           @click="handleSelectSkin(skin.id)"
         >
-          <span class="theme-thumb" :style="sceneryStyle(skin.id)">
+          <span class="theme-thumb" :style="skinSceneryStyles[skin.id]">
             <span v-if="skinId === skin.id" class="theme-check">
               <el-icon :size="12"><Check /></el-icon>
             </span>
@@ -365,10 +394,10 @@ onBeforeUnmount(() => {
           type="button"
           class="theme-card"
           :class="{ 'is-active': skinId === 'custom' }"
-          title="自定义皮肤"
+          title="应用自定义皮肤（点击右侧「编辑自定义」可修改）"
           @click="handleSelectSkin('custom')"
         >
-          <span class="theme-thumb" :style="sceneryStyle('custom')">
+          <span class="theme-thumb" :style="skinSceneryStyles.custom">
             <span v-if="skinId === 'custom'" class="theme-check">
               <el-icon :size="12"><Check /></el-icon>
             </span>
@@ -376,16 +405,16 @@ onBeforeUnmount(() => {
           <span class="theme-name">{{ customCardInfo.name }}</span>
         </button>
 
-        <!-- 新建自定义皮肤 -->
+        <!-- 新建 / 编辑自定义皮肤 -->
         <button
           v-if="!editorVisible"
           type="button"
           class="theme-card theme-card-create"
-          title="创建自定义皮肤"
+          :title="customCardInfo ? '编辑自定义皮肤' : '创建自定义皮肤'"
           @click="openEditor"
         >
-          <span class="theme-thumb theme-thumb-create">＋</span>
-          <span class="theme-name">自定义</span>
+          <span class="theme-thumb theme-thumb-create">{{ customCardInfo ? "✎" : "＋" }}</span>
+          <span class="theme-name">{{ customCardInfo ? "编辑自定义" : "自定义" }}</span>
         </button>
       </div>
     </section>
@@ -397,8 +426,8 @@ onBeforeUnmount(() => {
           <div class="settings-row-label">背景画法</div>
           <div class="settings-row-desc">
             {{ backdropStyle === "photo"
-              ? "实景照片（来源见 src/assets/skins/CREDITS.md）"
-              : "纯 CSS 渐变风景，分辨率无关、不占体积" }}
+              ? "实景照片背景（内置精选免费商用摄影素材）"
+              : "纯 CSS 渐变风景，分辨率无关、更省资源" }}
           </div>
         </div>
         <div class="settings-row-control">
@@ -512,7 +541,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="custom-editor-preview">
-        <span class="editor-preview-thumb" :style="draftSceneryStyle()"></span>
+        <span class="editor-preview-thumb" :style="draftSceneryStyle"></span>
         <span class="ts-hint">
           {{ draft.backgroundImage
             ? "背景图会铺满窗口，并自动叠加一层薄雾保证文字清晰"

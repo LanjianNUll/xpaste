@@ -2,11 +2,13 @@ use std::io::Cursor;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 
 #[derive(Debug, Clone, FromRow)]
 pub struct ClipboardItemRow {
     pub format: String,
+    #[allow(dead_code)]
     pub category: String,
     pub text: Option<String>,
     pub html: Option<String>,
@@ -148,43 +150,36 @@ impl ClipboardItem {
     }
 }
 
-/// 为剪贴板内容生成稳定指纹，用于快速定位可合并的重复记录。
+/// 为剪贴板内容生成抗碰撞 SHA-256 指纹（64 位十六进制），用于唯一去重与收藏关联。
 pub fn content_fingerprint(item: &NewClipboardItem) -> String {
-    let mut hash = 0xcbf29ce484222325_u64;
-    hash_optional_bytes(&mut hash, Some(item.format.as_bytes()));
-    hash_optional_bytes(&mut hash, Some(item.category.as_bytes()));
-    hash_optional_bytes(&mut hash, item.text.as_deref().map(str::as_bytes));
-    hash_optional_bytes(&mut hash, item.html.as_deref().map(str::as_bytes));
-    hash_optional_bytes(&mut hash, item.file_path.as_deref().map(str::as_bytes));
-    hash_optional_bytes(&mut hash, item.color.as_deref().map(str::as_bytes));
-    hash_optional_bytes(&mut hash, item.image.as_deref());
-    hash_optional_i64(&mut hash, item.image_width);
-    hash_optional_i64(&mut hash, item.image_height);
-    format!("{hash:016x}")
+    let mut hasher = Sha256::new();
+    hash_optional_bytes(&mut hasher, Some(item.format.as_bytes()));
+    hash_optional_bytes(&mut hasher, Some(item.category.as_bytes()));
+    hash_optional_bytes(&mut hasher, item.text.as_deref().map(str::as_bytes));
+    hash_optional_bytes(&mut hasher, item.html.as_deref().map(str::as_bytes));
+    hash_optional_bytes(&mut hasher, item.file_path.as_deref().map(str::as_bytes));
+    hash_optional_bytes(&mut hasher, item.color.as_deref().map(str::as_bytes));
+    hash_optional_bytes(&mut hasher, item.image.as_deref());
+    hash_optional_i64(&mut hasher, item.image_width);
+    hash_optional_i64(&mut hasher, item.image_height);
+    hex::encode(hasher.finalize())
 }
 
-fn hash_optional_i64(hash: &mut u64, value: Option<i64>) {
+fn hash_optional_i64(hasher: &mut Sha256, value: Option<i64>) {
     match value {
-        Some(number) => hash_optional_bytes(hash, Some(&number.to_le_bytes())),
-        None => hash_optional_bytes(hash, None),
+        Some(number) => hash_optional_bytes(hasher, Some(&number.to_le_bytes())),
+        None => hash_optional_bytes(hasher, None),
     }
 }
 
-fn hash_optional_bytes(hash: &mut u64, value: Option<&[u8]>) {
+fn hash_optional_bytes(hasher: &mut Sha256, value: Option<&[u8]>) {
     match value {
         Some(bytes) => {
-            hash_bytes(hash, &[1]);
-            hash_bytes(hash, &(bytes.len() as u64).to_le_bytes());
-            hash_bytes(hash, bytes);
+            hasher.update([1u8]);
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
         }
-        None => hash_bytes(hash, &[0]),
-    }
-}
-
-fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
-    for byte in bytes {
-        *hash ^= u64::from(*byte);
-        *hash = hash.wrapping_mul(0x100000001b3);
+        None => hasher.update([0u8]),
     }
 }
 
@@ -296,6 +291,35 @@ pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
+/// 零拷贝编码 `&RgbaImage` → PNG 压缩字节（避免截图等大画面额外 clone 几十 MB）。
+pub fn encode_rgba_ref_to_png(
+    rgba: &image::RgbaImage,
+    max_dimension: Option<u32>,
+) -> Option<(Vec<u8>, i64, i64)> {
+    use image::ImageEncoder;
+
+    let mut buffer = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut buffer,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
+
+    if let Some(max_dim) = max_dimension {
+        if rgba.width() > max_dim || rgba.height() > max_dim {
+            let resized = image::DynamicImage::ImageRgba8(rgba.clone()).thumbnail(max_dim, max_dim);
+            let (w, h) = (resized.width(), resized.height());
+            resized.write_with_encoder(encoder).ok()?;
+            return Some((buffer, i64::from(w), i64::from(h)));
+        }
+    }
+
+    encoder
+        .write_image(rgba.as_raw(), rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some((buffer, i64::from(rgba.width()), i64::from(rgba.height())))
+}
+
 /// RGBA 原始字节 → PNG 压缩字节；可指定最长边，返回实际尺寸。
 pub fn encode_png_data(
     bytes: Vec<u8>,
@@ -403,7 +427,7 @@ pub fn decode_sync_image(encoded: &str) -> Option<(Vec<u8>, i64, i64)> {
         return None;
     }
 
-    // 读一次头部拿尺寸并确认是合法 PNG：坏图直接丢弃，别让它进本地库
+    // 读头部校验尺寸，并完整解码校验 IDAT 与解压后 RGBA 内存上限，防止损坏图或 PNG 炸弹入库
     let mut reader = image::ImageReader::new(Cursor::new(&png))
         .with_guessed_format()
         .ok()?;
@@ -413,6 +437,24 @@ pub fn decode_sync_image(encoded: &str) -> Option<(Vec<u8>, i64, i64)> {
     limits.max_alloc = Some(MAX_ALLOC_BYTES);
     reader.limits(limits);
     let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let decoded_bytes = u64::from(width).checked_mul(u64::from(height))?.checked_mul(4)?;
+    if decoded_bytes > MAX_ALLOC_BYTES {
+        return None;
+    }
+    // 再验证一次完整解码，确保 IDAT 未损坏
+    let mut verify_reader = image::ImageReader::new(Cursor::new(&png))
+        .with_guessed_format()
+        .ok()?;
+    let mut verify_limits = image::Limits::default();
+    verify_limits.max_image_width = Some(8192);
+    verify_limits.max_image_height = Some(8192);
+    verify_limits.max_alloc = Some(MAX_ALLOC_BYTES);
+    verify_reader.limits(verify_limits);
+    verify_reader.decode().ok()?;
+
     Some((png, i64::from(width), i64::from(height)))
 }
 

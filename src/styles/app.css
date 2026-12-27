@@ -8,7 +8,7 @@
   /* 圆角交给 theme.css 的 --radius-* 令牌统一管理，这里只喂给 Element Plus */
   --el-border-radius-base: 6px;
   --el-border-radius-small: 6px;
-  --el-font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --el-font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
 }
 
 * {
@@ -17,7 +17,7 @@
 
 body {
   margin: 0;
-  font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
   font-size: 14px;
   color: var(--text);
   background: var(--bg);
@@ -58,13 +58,12 @@ select {
 
 /*
  * 整体骨架：左侧固定侧边栏 + 右侧主列。
- * 侧边栏不透明（用毛玻璃而非完全透明），内容区透出皮肤背景——
-/*
- * 整体骨架：左侧固定侧边栏 + 右侧主列。
  * 窗口四周留出间距，侧边栏与主列各自成为一张独立卡片，
  * 皮肤背景从卡片之间的空隙透出——既保留沉浸感，又让结构清晰。
  */
 .app-shell {
+  position: relative;
+  z-index: 1;
   height: 100vh;
   display: flex;
   flex-direction: row;
@@ -254,7 +253,7 @@ select {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 0 0 18px;
+  padding: 0 12px 0 18px;
   border-bottom: 1px solid var(--stroke);
   user-select: none;
 }
@@ -295,6 +294,11 @@ select {
   color: var(--text-soft);
   cursor: pointer;
   transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.toolbar-icon-btn:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text);
 }
 
 /*

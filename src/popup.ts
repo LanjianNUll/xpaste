@@ -6,6 +6,9 @@ import PopupWindow from "./PopupWindow.vue";
 import "./styles/theme.css";
 import "./styles/app.css";
 import { initTheme } from "./services/theme";
+import { isMacOS, isWindows } from "./services/platform";
+
+document.documentElement.dataset.os = isMacOS ? "mac" : isWindows ? "win" : "other";
 
 const app = createApp(PopupWindow);
 app.use(ElementPlus);

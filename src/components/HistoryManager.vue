@@ -1,29 +1,35 @@
 <script setup lang="ts">
-import { ref, onMounted, watch } from "vue";
+import { ref, onMounted, onBeforeUnmount } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { ArrowDown, Search } from "@element-plus/icons-vue";
 import zhCn from "element-plus/dist/locale/zh-cn.mjs";
-import type { ClipboardItem, DateRangeType, DateRange } from "@/types";
+import type { ClipboardItem, DateRangeType } from "@/types";
 import {
   fetchHistoryPage,
   clearHistory,
   deleteHistoryItem,
   deleteHistoryItems,
-  deleteHistoryByFormat,
   deleteHistoryByCategory,
-  getFormatStats,
   getCategoryStats,
-  getClipboardImage,
+  setClipboard,
+  subscribeClipboardUpdates,
   toggleFavorite
 } from "@/services/api";
-import { openImageViewer } from "@/services/imageViewer";
+import {
+  categoryLabel,
+  formatDateTime,
+  formatLabel,
+  getFilterDateRange,
+  normalizeSafeHttpUrl,
+  previewClipboardImage,
+  safeCssColor,
+  shortPreview
+} from "@/utils/clipboardFormat";
 import LazyClipboardImage from "@/components/LazyClipboardImage.vue";
-import ImageViewer from "@/components/ImageViewer.vue";
 
 const filters = ref({
   dateRange: "today" as DateRangeType,
   customDateRange: [new Date(), new Date()] as [Date, Date],
-  formats: [] as string[],
   categories: [] as string[],
   keyword: ""
 });
@@ -32,107 +38,58 @@ const items = ref<ClipboardItem[]>([]);
 const selectedItems = ref<ClipboardItem[]>([]);
 const loading = ref(false);
 const pagination = ref({ currentPage: 1, pageSize: 20, total: 0 });
-const formatStats = ref<Array<[string, number]>>([]);
 const categoryStats = ref<Array<[string, number]>>([]);
+const tableRef = ref<{ setScrollTop: (top: number) => void } | null>(null);
 
 const debounceHandle = ref<number | null>(null);
-
-// 图片预览
-
-const formatLabel: Record<string, string> = {
-  text: "文本",
-  image: "图片",
-  html: "HTML",
-  file: "文件",
-  color: "颜色",
-  link: "链接"
-};
-
-const categoryLabel: Record<string, string> = {
-  link: "链接",
-  image: "图片",
-  text: "文本",
-  file: "文件",
-  folder: "文件夹"
-};
-
-function getDateRange(type: DateRangeType): DateRange | null {
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  
-  switch(type) {
-    case "all":
-      return null; // 返回null表示不限制时间范围
-    case "today":
-      return {
-        startTs: today.getTime(),
-        endTs: today.getTime() + 86400000 - 1
-      };
-    case "yesterday":
-      const yesterday = new Date(today.getTime() - 86400000);
-      return {
-        startTs: yesterday.getTime(),
-        endTs: yesterday.getTime() + 86400000 - 1
-      };
-    case "beforeYesterday":
-      const beforeYesterday = new Date(today.getTime() - 172800000);
-      return {
-        startTs: beforeYesterday.getTime(),
-        endTs: beforeYesterday.getTime() + 86400000 - 1
-      };
-    case "customRange":
-      if (filters.value.customDateRange && filters.value.customDateRange.length === 2) {
-        const [start, end] = filters.value.customDateRange;
-        const startDate = new Date(start.getFullYear(), start.getMonth(), start.getDate());
-        const endDate = new Date(end.getFullYear(), end.getMonth(), end.getDate());
-        return {
-          startTs: startDate.getTime(),
-          endTs: endDate.getTime() + 86400000 - 1
-        };
-      }
-      return {
-        startTs: today.getTime(),
-        endTs: today.getTime() + 86400000 - 1
-      };
-  }
-}
+const unlistenHandle = ref<(() => void) | null>(null);
+let loadRequestId = 0;
 
 async function loadHistory() {
+  const requestId = ++loadRequestId;
   loading.value = true;
   try {
-    const range = getDateRange(filters.value.dateRange);
+    const range = getFilterDateRange(filters.value.dateRange, filters.value.customDateRange);
     const result = await fetchHistoryPage({
       startTs: range?.startTs,
       endTs: range?.endTs,
       keyword: filters.value.keyword,
-      formats: filters.value.formats,
+      formats: [],
       categories: filters.value.categories,
       page: pagination.value.currentPage,
       pageSize: pagination.value.pageSize
     });
+    if (requestId !== loadRequestId) return;
+
+    // 删光当前页最后一条后自动回退到上一有效页，避免停在空页
+    if (result.items.length === 0 && result.total > 0 && pagination.value.currentPage > 1) {
+      const lastPage = Math.max(1, Math.ceil(result.total / pagination.value.pageSize));
+      pagination.value.currentPage = Math.min(pagination.value.currentPage - 1, lastPage);
+      void loadHistory();
+      return;
+    }
+
     items.value = result.items;
     pagination.value.total = result.total;
-    
-    // 加载统计信息
-    await Promise.all([loadFormatStats(), loadCategoryStats()]);
-  } catch (err) {
-    ElMessage.error("加载历史记录失败");
+
+    await loadCategoryStats(requestId);
+  } catch {
+    if (requestId === loadRequestId) {
+      ElMessage.error("加载历史记录失败");
+    }
   } finally {
-    loading.value = false;
+    if (requestId === loadRequestId) {
+      loading.value = false;
+    }
   }
 }
 
-async function loadFormatStats() {
+async function loadCategoryStats(requestId: number) {
   try {
-    formatStats.value = await getFormatStats();
-  } catch (err) {
-    console.error("加载格式统计信息失败", err);
-  }
-}
-
-async function loadCategoryStats() {
-  try {
-    categoryStats.value = await getCategoryStats();
+    const stats = await getCategoryStats();
+    if (requestId === loadRequestId) {
+      categoryStats.value = stats;
+    }
   } catch (err) {
     console.error("加载分类统计信息失败", err);
   }
@@ -143,6 +100,7 @@ function debounceLoad() {
     window.clearTimeout(debounceHandle.value);
   }
   debounceHandle.value = window.setTimeout(() => {
+    debounceHandle.value = null;
     reloadFromFirstPage();
   }, 300);
 }
@@ -152,114 +110,68 @@ function handleSelectionChange(selection: ClipboardItem[]) {
 }
 
 function handlePageChange() {
-  loadHistory();
-  // 分页变化时自动滚动到顶部
-  window.scrollTo({ top: 0, behavior: 'smooth' });
+  void loadHistory();
+  tableRef.value?.setScrollTop(0);
 }
 
 function reloadFromFirstPage() {
   pagination.value.currentPage = 1;
-  loadHistory();
+  void loadHistory();
+  tableRef.value?.setScrollTop(0);
 }
 
-function formatTime(ts: number) {
-  const date = new Date(ts);
-  return `${date.getMonth() + 1}/${date.getDate()} ${date.getHours().toString().padStart(2, "0")}:${date
-    .getMinutes()
-    .toString()
-    .padStart(2, "0")}`;
-}
-
-function shortPreview(item: ClipboardItem) {
-  if (item.format === "image") {
-    return "[图片]";
-  }
-  if (item.format === "file") {
-    return filePreview(item);
-  }
-  if (item.format === "color") {
-    return item.color ?? item.text ?? "[颜色]";
-  }
-  const text = item.text ?? item.html ?? "";
-  return text.length > 100 ? text.substring(0, 100) + "..." : text;
-}
-
-/**
- * 文件/文件夹记录的内容预览：展示完整路径（不再只显示文件名）；
- * 多选时展示首个路径并标注数量，粘贴时会写入全部路径。
- */
-function filePreview(item: ClipboardItem) {
-  const paths = (item.text ?? item.filePath ?? "")
-    .split(/\r?\n/)
-    .map((path) => path.trim())
-    .filter(Boolean);
-  if (paths.length === 0) {
-    return "[文件]";
-  }
-  if (paths.length === 1) {
-    return paths[0];
-  }
-  return `${paths[0]} 等 ${paths.length} 个路径`;
-}
-
-/** 打开全局全屏预览：与主界面、快捷窗口共用同一个组件 */
 async function openImagePreview(item: ClipboardItem) {
-  try {
-    const data = await getClipboardImage(item.id, true);
-    if (!data) {
-      ElMessage.warning("图片已失效或读取失败");
-      return;
-    }
-    openImageViewer(`data:image/png;base64,${data}`, `剪贴板图片_${formatTime(item.createdAt).replace(":", "")}`);
-  } catch {
-    ElMessage.error("加载图片失败");
-  }
+  await previewClipboardImage(item, "history", "剪贴板图片");
 }
 
 async function openLink(item: ClipboardItem) {
-  const url = item.text ?? item.html ?? "";
-  if (!url) {
-    ElMessage.warning("无效的链接");
+  const safeUrl = normalizeSafeHttpUrl(item.text ?? "");
+  if (!safeUrl) {
+    ElMessage.warning("仅支持打开有效的 http / https 链接");
     return;
   }
-  
+
   try {
-    // 使用 Tauri API 在默认浏览器中打开链接
     const { open } = await import("@tauri-apps/plugin-shell");
-    await open(url);
+    await open(safeUrl);
   } catch (err) {
     console.error("打开链接失败:", err);
     ElMessage.error("打开链接失败");
   }
 }
 
-/** 收藏切换：后端广播会同步其它窗口，这里刷新表格拿到最新的收藏标记。 */
+async function handleCopyItem(item: ClipboardItem) {
+  try {
+    await setClipboard(item.id, "history");
+    ElMessage.success("已写入剪贴板，可直接粘贴");
+  } catch {
+    ElMessage.error("复制失败");
+  }
+}
+
 async function handleToggleFavorite(item: ClipboardItem) {
   try {
     const favorited = await toggleFavorite(item.id);
     ElMessage.success(favorited ? "已收藏" : "已取消收藏");
     await loadHistory();
-  } catch (err) {
+  } catch {
     ElMessage.error("收藏操作失败");
   }
 }
 
 async function handleDeleteItem(item: ClipboardItem) {
+  const label = item.category === "folder" ? "文件夹" : (formatLabel[item.format] ?? item.format);
   try {
-    await ElMessageBox.confirm(
-      `确定要删除这条${formatLabel[item.format]}记录吗？`,
-      "确认删除",
-      {
-        type: "warning",
-        confirmButtonText: "删除",
-        cancelButtonText: "取消"
-      }
-    );
-    
+    await ElMessageBox.confirm(`确定要删除这条${label}记录吗？`, "确认删除", {
+      type: "warning",
+      confirmButtonText: "删除",
+      cancelButtonText: "取消"
+    });
+
     await deleteHistoryItem(item.id);
     ElMessage.success("已删除");
     await loadHistory();
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (err !== "cancel") {
       ElMessage.error("删除失败");
     }
@@ -271,7 +183,7 @@ async function handleBatchDelete() {
     ElMessage.warning("请先选择要删除的记录");
     return;
   }
-  
+
   try {
     await ElMessageBox.confirm(
       `确定要删除选中的 ${selectedItems.value.length} 条记录吗？`,
@@ -282,46 +194,22 @@ async function handleBatchDelete() {
         cancelButtonText: "取消"
       }
     );
-    
-    await deleteHistoryItems(selectedItems.value.map(item => item.id));
-    
-    ElMessage.success(`已删除 ${selectedItems.value.length} 条记录`);
+
+    const count = selectedItems.value.length;
+    await deleteHistoryItems(selectedItems.value.map((item) => item.id));
+    ElMessage.success(`已删除 ${count} 条记录`);
     selectedItems.value = [];
     await loadHistory();
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (err !== "cancel") {
       ElMessage.error("批量删除失败");
     }
   }
 }
 
-async function handleDeleteByFormat(format: string) {
-  const label = formatLabel[format];
-  
-  try {
-    await ElMessageBox.confirm(
-      `确定要删除所有${label}类型的记录吗？此操作不可恢复！`,
-      "确认删除",
-      {
-        type: "warning",
-        confirmButtonText: "删除",
-        cancelButtonText: "取消"
-      }
-    );
-    
-    const count = await deleteHistoryByFormat(format);
-    ElMessage.success(`已删除 ${count} 条${label}记录`);
-    await loadHistory();
-  } catch (err: any) {
-    if (err !== "cancel") {
-      ElMessage.error("删除失败");
-    }
-  }
-}
-
 async function handleDeleteByCategory(category: string) {
-  const label = categoryLabel[category] || formatLabel[category] || category;
-  
+  const label = categoryLabel[category as ClipboardItem["category"]] || category;
+
   try {
     await ElMessageBox.confirm(
       `确定要删除所有${label}类型的记录吗？此操作不可恢复！`,
@@ -332,11 +220,11 @@ async function handleDeleteByCategory(category: string) {
         cancelButtonText: "取消"
       }
     );
-    
+
     const count = await deleteHistoryByCategory(category);
     ElMessage.success(`已删除 ${count} 条${label}记录`);
     await loadHistory();
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (err !== "cancel") {
       ElMessage.error("删除失败");
     }
@@ -346,7 +234,7 @@ async function handleDeleteByCategory(category: string) {
 async function handleClearAll() {
   try {
     await ElMessageBox.confirm(
-      "确定要清空所有历史记录吗？此操作不可恢复！",
+      "确定要清空所有历史记录吗？此操作不可恢复（收藏夹不受影响）！",
       "确认清空",
       {
         type: "error",
@@ -354,26 +242,35 @@ async function handleClearAll() {
         cancelButtonText: "取消"
       }
     );
-    
+
     await clearHistory();
     ElMessage.success("已清空所有历史记录");
     await loadHistory();
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (err !== "cancel") {
       ElMessage.error("清空失败");
     }
   }
 }
 
-onMounted(() => {
-  loadHistory();
+onMounted(async () => {
+  await loadHistory();
+  try {
+    unlistenHandle.value = await subscribeClipboardUpdates(() => {
+      void loadHistory();
+    });
+  } catch (err) {
+    console.error("clipboard://updated listener failed for HistoryManager", err);
+  }
 });
 
-watch(() => filters.value.customDateRange, () => {
-  if (filters.value.dateRange === "customRange") {
-    reloadFromFirstPage();
+onBeforeUnmount(() => {
+  if (debounceHandle.value != null) {
+    window.clearTimeout(debounceHandle.value);
+    debounceHandle.value = null;
   }
-}, { deep: true });
+  unlistenHandle.value?.();
+});
 </script>
 
 <template>
@@ -381,14 +278,12 @@ watch(() => filters.value.customDateRange, () => {
     <!-- 筛选区域 -->
     <el-card class="filter-section" shadow="never">
       <div class="filter-container">
-        <!-- 左侧筛选条件 -->
         <el-space wrap class="filter-space">
-          <!-- 时间范围选择 -->
-          <el-select 
-            v-model="filters.dateRange" 
+          <el-select
+            v-model="filters.dateRange"
             placeholder="时间范围"
-            @change="reloadFromFirstPage"
             style="width: 130px"
+            @change="reloadFromFirstPage"
           >
             <el-option label="全部" value="all" />
             <el-option label="今天" value="today" />
@@ -396,58 +291,56 @@ watch(() => filters.value.customDateRange, () => {
             <el-option label="前天" value="beforeYesterday" />
             <el-option label="自定义范围" value="customRange" />
           </el-select>
-          
-          <!-- 自定义时间范围选择器 -->
+
           <el-date-picker
             v-if="filters.dateRange === 'customRange'"
             v-model="filters.customDateRange"
             type="daterange"
+            :clearable="false"
             range-separator="至"
             start-placeholder="开始日期"
             end-placeholder="结束日期"
-            @change="reloadFromFirstPage"
             style="width: 260px"
+            @change="reloadFromFirstPage"
           />
-          
-          <!-- 分类筛选 -->
+
           <el-select
             v-model="filters.categories"
             multiple
             placeholder="分类筛选"
-            @change="reloadFromFirstPage"
-            style="width: 150px"
+            style="width: 160px"
             collapse-tags
             collapse-tags-tooltip
+            @change="reloadFromFirstPage"
           >
             <el-option label="链接" value="link" />
             <el-option label="文本" value="text" />
             <el-option label="图片" value="image" />
             <el-option label="文件" value="file" />
+            <el-option label="文件夹" value="folder" />
           </el-select>
-          
-          <!-- 关键字搜索 -->
+
           <el-input
             v-model="filters.keyword"
             placeholder="搜索内容..."
             clearable
-            @input="debounceLoad"
             :prefix-icon="Search"
             style="width: 200px"
+            @input="debounceLoad"
           />
         </el-space>
 
-        <!-- 右侧批量操作按钮 -->
         <div class="batch-operations">
           <el-space wrap>
-            <el-button 
-              type="danger" 
-              @click="handleBatchDelete" 
-              :disabled="selectedItems.length === 0"
+            <el-button
+              type="danger"
               size="small"
+              :disabled="selectedItems.length === 0"
+              @click="handleBatchDelete"
             >
               批量删除 ({{ selectedItems.length }})
             </el-button>
-            
+
             <el-dropdown @command="handleDeleteByCategory">
               <el-button type="warning" size="small">
                 按类型删除
@@ -459,111 +352,105 @@ watch(() => filters.value.customDateRange, () => {
                   <el-dropdown-item command="text">删除所有文本</el-dropdown-item>
                   <el-dropdown-item command="image">删除所有图片</el-dropdown-item>
                   <el-dropdown-item command="file">删除所有文件</el-dropdown-item>
+                  <el-dropdown-item command="folder">删除所有文件夹</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
-            
+
             <el-button type="danger" plain size="small" @click="handleClearAll">清空全部</el-button>
           </el-space>
         </div>
       </div>
     </el-card>
 
-    <!-- 统计信息 -->
+    <!-- 统计信息：区分当前筛选命中数与全库分类分布 -->
     <div class="stats-bar">
-      <span class="stats-total">共 {{ pagination.total }} 条记录</span>
-      <el-tag 
-        v-for="stat in categoryStats" 
-        :key="stat[0]" 
+      <span class="stats-total">当前筛选 {{ pagination.total }} 条</span>
+      <span v-if="categoryStats.length > 0" class="stats-divider">· 全库分布：</span>
+      <el-tag
+        v-for="stat in categoryStats"
+        :key="stat[0]"
         size="small"
         :type="stat[0] === 'link' ? 'success' : 'info'"
       >
-        {{ categoryLabel[stat[0]] || formatLabel[stat[0]] || stat[0] }}: {{ stat[1] }}
+        {{ categoryLabel[stat[0] as ClipboardItem['category']] || stat[0] }}: {{ stat[1] }}
       </el-tag>
     </div>
 
-    <!-- 记录列表 -->
+    <!-- 记录列表：height="100%" 启用表格内部纵向滚动与吸顶表头 -->
     <div class="table-container">
       <el-table
-        :data="items"
-        @selection-change="handleSelectionChange"
+        ref="tableRef"
         v-loading="loading"
+        :data="items"
+        height="100%"
         stripe
         style="width: 100%"
         empty-text="暂无记录"
+        @selection-change="handleSelectionChange"
       >
-      <el-table-column type="selection" width="55" />
-      
-      <el-table-column label="时间" width="120">
-        <template #default="{ row }">
-          {{ formatTime(row.createdAt) }}
-        </template>
-      </el-table-column>
-      
-      <el-table-column label="类型" width="100">
-        <template #default="{ row }">
-          <el-tag 
-            size="small" 
-            :type="row.category === 'link' ? 'success' : 'primary'"
-          >
-            {{ row.category === 'link' ? '链接' : row.category === 'folder' ? '文件夹' : formatLabel[row.format] }}
-          </el-tag>
-        </template>
-      </el-table-column>
-      
-      <el-table-column label="来源" width="110">
-        <template #default="{ row }">
-          <el-tag v-if="row.sourceDevice" size="small" type="info" effect="plain">
-            {{ row.sourceDevice }}
-          </el-tag>
-          <span v-else class="source-local">本机</span>
-        </template>
-      </el-table-column>
+        <el-table-column type="selection" width="50" />
 
-      <el-table-column label="内容预览" min-width="400">
-        <template #default="{ row }">
-          <div v-if="row.format === 'image'" class="preview-image" @click="openImagePreview(row)">
-            <LazyClipboardImage :item-id="row.id" class="thumbnail" alt="预览" />
-            <span class="image-label">[图片] 点击放大</span>
-          </div>
-          <div v-else-if="row.category === 'link'" class="preview-link" @click="openLink(row)">
-            <span class="link-icon">🔗</span>
-            <span class="link-text">{{ shortPreview(row) }}</span>
-          </div>
-          <div v-else-if="row.format === 'color'" class="preview-color">
-            <div 
-              class="color-block" 
-              :style="{ background: row.color || row.text || '#fff' }"
-            />
-            <span>{{ row.color || row.text }}</span>
-          </div>
-          <div v-else class="preview-text">
-            {{ shortPreview(row) }}
-          </div>
-        </template>
-      </el-table-column>
-      
-      <el-table-column label="操作" width="140" fixed="right">
-        <template #default="{ row }">
-          <el-button
-            type="primary"
-            size="small"
-            link
-            @click="handleToggleFavorite(row)"
-          >
-            {{ row.favorited ? "取消收藏" : "收藏" }}
-          </el-button>
-          <el-button
-            type="danger"
-            size="small"
-            @click="handleDeleteItem(row)"
-            link
-          >
-            删除
-          </el-button>
-        </template>
-      </el-table-column>
-    </el-table>
+        <el-table-column label="时间" width="118">
+          <template #default="{ row }">
+            {{ formatDateTime(row.createdAt) }}
+          </template>
+        </el-table-column>
+
+        <el-table-column label="类型" width="90">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.category === 'link' ? 'success' : 'primary'">
+              {{ row.category === 'link' ? '链接' : row.category === 'folder' ? '文件夹' : formatLabel[row.format as ClipboardItem['format']] || row.format }}
+            </el-tag>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="来源" width="104">
+          <template #default="{ row }">
+            <el-tag v-if="row.sourceDevice" size="small" type="info" effect="plain">
+              {{ row.sourceDevice }}
+            </el-tag>
+            <span v-else class="source-local">本机</span>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="内容预览" min-width="320">
+          <template #default="{ row }">
+            <div v-if="row.format === 'image'" class="preview-image" @click="openImagePreview(row)">
+              <LazyClipboardImage :item-id="row.id" class="thumbnail" alt="预览" />
+              <span class="image-label">[图片] 点击放大</span>
+            </div>
+            <div v-else-if="row.category === 'link'" class="preview-link" @click="openLink(row)">
+              <span class="link-icon">🔗</span>
+              <span class="link-text">{{ shortPreview(row, 100) }}</span>
+            </div>
+            <div v-else-if="row.format === 'color'" class="preview-color">
+              <div
+                class="color-block"
+                :style="{ backgroundColor: safeCssColor(row.color || row.text) || '#ffffff' }"
+              />
+              <span>{{ row.color || row.text }}</span>
+            </div>
+            <div v-else class="preview-text">
+              {{ shortPreview(row, 100) }}
+            </div>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="操作" width="172" fixed="right">
+          <template #default="{ row }">
+            <el-button type="primary" size="small" link @click="handleCopyItem(row)">
+              复制
+            </el-button>
+            <el-button type="primary" size="small" link @click="handleToggleFavorite(row)">
+              {{ row.favorited ? "取消收藏" : "收藏" }}
+            </el-button>
+            <el-button type="danger" size="small" link @click="handleDeleteItem(row)">
+              删除
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
     </div>
 
     <!-- 分页 -->
@@ -574,19 +461,15 @@ watch(() => filters.value.customDateRange, () => {
         :page-sizes="[10, 20, 50, 100]"
         :total="pagination.total"
         layout="total, sizes, prev, pager, next, jumper"
+        class="pagination"
         @size-change="reloadFromFirstPage"
         @current-change="handlePageChange"
-        class="pagination"
       />
     </el-config-provider>
-
-    <!-- 全局图片预览器：与主界面、快捷窗口共用 -->
-    <ImageViewer />
   </div>
 </template>
 
 <style scoped>
-/* 外层 .main-content 已负责留白，这里不再重复加内边距，避免双重留白 */
 .history-manager {
   padding: 0;
   display: flex;
@@ -623,20 +506,24 @@ watch(() => filters.value.customDateRange, () => {
 
 .stats-bar {
   display: flex;
-  gap: 12px;
+  gap: 8px;
   align-items: center;
   padding: 4px 2px;
-  font-size: 14px;
+  font-size: 13px;
   color: var(--el-text-color-regular);
   flex-wrap: wrap;
   flex-shrink: 0;
 }
 
+.stats-divider {
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .table-container {
   flex: 1;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
+  overflow: hidden;
 }
 
 .stats-total {
@@ -656,7 +543,6 @@ watch(() => filters.value.customDateRange, () => {
   opacity: 0.8;
 }
 
-/* 本机记录的来源列：不抢眼，但让"这条是同步来的"一眼可辨 */
 .source-local {
   color: var(--el-text-color-placeholder);
   font-size: 12px;
@@ -689,11 +575,11 @@ watch(() => filters.value.customDateRange, () => {
 }
 
 .thumbnail {
-  max-width: 60px;
-  max-height: 60px;
-  object-fit: cover;
+  width: 56px;
+  height: 56px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--el-border-color);
+  flex-shrink: 0;
 }
 
 .image-label {
@@ -708,8 +594,8 @@ watch(() => filters.value.customDateRange, () => {
 }
 
 .color-block {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--el-border-color);
   flex-shrink: 0;
@@ -725,7 +611,7 @@ watch(() => filters.value.customDateRange, () => {
 
 .pagination {
   justify-content: flex-end;
-  margin-top: 16px;
+  margin-top: 8px;
   flex-shrink: 0;
 }
 

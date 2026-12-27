@@ -41,5 +41,16 @@ export const hotkeyPlaceholder = isMacOS
   ? "例如：Cmd+Shift+V, Option+V"
   : "例如：Win+V, Ctrl+Shift+V";
 
+/** 截图快捷键输入框示例文案。 */
+export const captureHotkeyPlaceholder = isMacOS
+  ? "例如：Cmd+Shift+A, Option+A"
+  : "例如：Alt+A, Ctrl+Shift+A";
+
 /** 快捷窗口里"粘贴"这个动作对应的按键提示。 */
 export const pasteKeyLabel = isMacOS ? "⌘V" : "Ctrl+V";
+
+/** 平台主修饰键符号（macOS 为 ⌘，其余为 Ctrl+）。 */
+export const modKey = isMacOS ? "⌘" : "Ctrl+";
+
+/** 平台回车键符号。 */
+export const enterKey = isMacOS ? "↵" : "Enter";

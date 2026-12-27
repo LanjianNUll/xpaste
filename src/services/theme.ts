@@ -470,20 +470,27 @@ export async function setEffectDensity(density: AmbientDensity): Promise<ThemeSt
   return state;
 }
 
+export interface SaveCustomSkinResult {
+  state: ThemeState;
+  persisted: boolean;
+}
+
 /** 保存自定义皮肤配置；保存即同步持久化并广播。 */
-export async function saveCustomSkin(config: CustomSkinConfig): Promise<ThemeState> {
+export async function saveCustomSkin(config: CustomSkinConfig): Promise<SaveCustomSkinResult> {
+  const primary = /^#[0-9a-fA-F]{6}$/.test(config.primary) ? config.primary : "#e63946";
   const normalized: CustomSkinConfig = {
     name: config.name.trim() || "自定义",
-    primary: config.primary,
+    primary,
     tintLight: normalizeTint(config.tintLight),
     tintDark: normalizeTint(config.tintDark),
     effect: isAmbientEffect(config.effect) ? config.effect : "none",
     backgroundImage: normalizeBackgroundImage(config.backgroundImage)
   };
+  let persisted = true;
   try {
     window.localStorage.setItem(CUSTOM_SKIN_STORAGE_KEY, JSON.stringify(normalized));
   } catch {
-    // 持久化失败时仍可本次会话内使用
+    persisted = false;
   }
   const state = loadThemeState();
   state.customSkin = normalized;
@@ -491,7 +498,7 @@ export async function saveCustomSkin(config: CustomSkinConfig): Promise<ThemeSta
     state.skin = "custom";
   }
   await commitThemeState(state);
-  return state;
+  return { state, persisted };
 }
 
 export async function removeCustomSkin(): Promise<ThemeState> {
@@ -504,10 +511,12 @@ export async function removeCustomSkin(): Promise<ThemeState> {
   state.customSkin = null;
   if (state.skin === "custom") {
     state.skin = "classic";
-    await commitThemeState(state);
   }
+  await commitThemeState(state);
   return state;
 }
+
+let themeInitialized = false;
 
 /**
  * 初始化当前窗口的主题：
@@ -519,6 +528,9 @@ export async function initTheme(): Promise<void> {
   const state = loadThemeState();
   applyThemeState(state);
   await syncNativeWindowTheme(state);
+
+  if (themeInitialized) return;
+  themeInitialized = true;
 
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
     const current = loadThemeState();

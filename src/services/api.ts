@@ -18,6 +18,8 @@ export interface ClipboardSdk {
   pasteText(text: string): Promise<void>;
   /** 只把任意文本写进剪贴板，不模拟按键。 */
   copyText(text: string): Promise<void>;
+  /** 复制敏感文本（如同步码）到剪贴板，不写入剪贴板历史也不参与同步。 */
+  copySecretText(text: string): Promise<void>;
   /** 取一条记录的完整文本（列表返回的是 4096 字符截断版）。 */
   getItemText(id: number, source?: ItemSource): Promise<string>;
   /** 打开编辑器窗口（贴在快捷面板右侧，面板本身不动）。 */
@@ -116,6 +118,10 @@ class TauriClipboardSdk implements ClipboardSdk {
 
   async copyText(text: string): Promise<void> {
     await invoke<void>("copy_text", { text });
+  }
+
+  async copySecretText(text: string): Promise<void> {
+    await invoke<void>("copy_secret_text", { text });
   }
 
   async getItemText(id: number, source?: ItemSource): Promise<string> {
@@ -270,6 +276,7 @@ export const setClipboard = clipboardSdk.copyItem.bind(clipboardSdk);
 export const setClipboardAndPaste = clipboardSdk.pasteItem.bind(clipboardSdk);
 export const pasteText = clipboardSdk.pasteText.bind(clipboardSdk);
 export const copyText = clipboardSdk.copyText.bind(clipboardSdk);
+export const copySecretText = clipboardSdk.copySecretText.bind(clipboardSdk);
 export const getItemText = clipboardSdk.getItemText.bind(clipboardSdk);
 export const openEditor = clipboardSdk.openEditor.bind(clipboardSdk);
 export const closeEditor = clipboardSdk.closeEditor.bind(clipboardSdk);

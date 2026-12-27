@@ -38,30 +38,87 @@ struct HotkeySpec {
 }
 
 impl HotkeySpec {
-    fn parse(hotkey: &str) -> Self {
-        let mut spec = HotkeySpec {
-            letter: 'V',
-            ctrl: false,
-            alt: false,
-            shift: false,
-            meta: false,
-        };
+    /// 严格校验快捷键：必须至少包含一个修饰键和一个有效字母键（A-Z），
+    /// 严禁无修饰单键劫持整个系统的字母输入，macOS 上严禁抢占系统粘贴键 Cmd+V。
+    fn parse(hotkey: &str) -> Result<Self, String> {
+        let trimmed = hotkey.trim();
+        if trimmed.is_empty() {
+            return Err("快捷键不能为空".to_string());
+        }
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        let mut meta = false;
+        let mut letter: Option<char> = None;
 
-        for part in hotkey.split('+') {
-            match part.trim().to_uppercase().as_str() {
-                "CTRL" | "CONTROL" => spec.ctrl = true,
-                "ALT" | "OPTION" => spec.alt = true,
-                "SHIFT" => spec.shift = true,
-                "SUPER" | "WIN" | "CMD" | "COMMAND" | "META" => spec.meta = true,
-                token => {
-                    if let Some(letter) = single_letter(token) {
-                        spec.letter = letter;
+        for raw in trimmed.split('+') {
+            let token = raw.trim().to_uppercase();
+            if token.is_empty() {
+                return Err(format!("快捷键格式无效：{hotkey}"));
+            }
+            match token.as_str() {
+                "CTRL" | "CONTROL" => ctrl = true,
+                "ALT" | "OPTION" => alt = true,
+                "SHIFT" => shift = true,
+                "SUPER" | "WIN" | "CMD" | "COMMAND" | "META" => meta = true,
+                other => {
+                    if let Some(ch) = single_letter(other) {
+                        if letter.is_some() {
+                            return Err(format!("快捷键只能包含一个主按键：{hotkey}"));
+                        }
+                        letter = Some(ch);
+                    } else {
+                        return Err(format!("不支持的按键（仅支持修饰键 + A-Z）：{raw}"));
                     }
                 }
             }
         }
 
-        spec
+        let Some(letter) = letter else {
+            return Err(format!("快捷键缺少 A-Z 主按键：{hotkey}"));
+        };
+        if !(ctrl || alt || shift || meta) {
+            return Err("快捷键必须包含至少一个修饰键（Ctrl/Alt/Shift/Win/Cmd）".to_string());
+        }
+        if cfg!(target_os = "macos") && meta && !ctrl && !alt && !shift && letter == 'V' {
+            return Err("macOS 上不能绑定 Cmd+V（会劫持系统正常粘贴），请加上 Shift 或换其他组合".to_string());
+        }
+
+        Ok(HotkeySpec {
+            letter,
+            ctrl,
+            alt,
+            shift,
+            meta,
+        })
+    }
+
+    fn canonical(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push(if cfg!(target_os = "macos") { "Option" } else { "Alt" });
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.meta {
+            parts.push(if cfg!(target_os = "macos") { "Cmd" } else { "Win" });
+        }
+        let mut out = parts.join("+");
+        out.push('+');
+        out.push(self.letter);
+        out
+    }
+
+    fn same_combo(&self, other: &Self) -> bool {
+        self.letter == other.letter
+            && self.ctrl == other.ctrl
+            && self.alt == other.alt
+            && self.shift == other.shift
+            && self.meta == other.meta
     }
 
     /// 当前平台的默认快捷键。
@@ -155,8 +212,9 @@ fn single_letter(token: &str) -> Option<char> {
 /// 两套实现都按"槽位"注册：面板和截图各占一个槽位，换绑只影响自己，
 /// 不会把另一条热键从系统里注销掉。
 #[cfg(target_os = "windows")]
-fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
-    let spec = HotkeySpec::parse(hotkey);
+fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<String, String> {
+    let spec = HotkeySpec::parse(hotkey)?;
+    let canonical = spec.canonical();
     let app_handle = app.clone();
 
     keyboard_hook::register_hotkey(
@@ -172,13 +230,15 @@ fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
                 let _ = window_controller::toggle_popup(&handle);
             });
         },
-    )
+    )?;
+    Ok(canonical)
 }
 
 /// Windows：注册截图热键。
 #[cfg(target_os = "windows")]
-fn apply_capture_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
-    let spec = HotkeySpec::parse(hotkey);
+fn apply_capture_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<String, String> {
+    let spec = HotkeySpec::parse(hotkey)?;
+    let canonical = spec.canonical();
     let app_handle = app.clone();
 
     keyboard_hook::register_hotkey(
@@ -192,21 +252,17 @@ fn apply_capture_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), Stri
             let handle = app_handle.clone();
             tauri::async_runtime::spawn(async move { capture::start(&handle) });
         },
-    )
+    )?;
+    Ok(canonical)
 }
 
-/// 非 Windows：按槽位注册一条系统全局快捷键。
-///
-/// 早期实现是"先 `unregister_all()` 再注册"，那在只有一条热键时没问题；
-/// 现在有面板和截图两条热键，全量注销会把另一条也一起干掉，
-/// 所以改成记录每个槽位当前注册的是哪个组合键，换绑时只注销自己那一条。
 #[cfg(not(target_os = "windows"))]
 fn register_global_shortcut<F>(
     app: &tauri::AppHandle,
     slot: &'static str,
     hotkey: &str,
     action: F,
-) -> Result<(), String>
+) -> Result<String, String>
 where
     F: Fn(&tauri::AppHandle) + Send + Sync + 'static,
 {
@@ -216,7 +272,8 @@ where
 
     static REGISTERED: OnceLock<Mutex<HashMap<&'static str, Shortcut>>> = OnceLock::new();
 
-    let spec = HotkeySpec::parse(hotkey);
+    let spec = HotkeySpec::parse(hotkey)?;
+    let canonical = spec.canonical();
     let code = spec
         .code()
         .ok_or_else(|| format!("不支持的按键（目前仅支持 A-Z）：{hotkey}"))?;
@@ -239,32 +296,54 @@ where
     let manager = app.global_shortcut();
     let registry = REGISTERED.get_or_init(|| Mutex::new(HashMap::new()));
 
-    if let Ok(mut map) = registry.lock() {
-        if let Some(previous) = map.remove(slot) {
-            let _ = manager.unregister(previous);
+    let previous = {
+        let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+        if map.iter().any(|(k, v)| *k != slot && *v == shortcut) {
+            return Err("该快捷键已被另一项功能占用，请换一个组合键".to_string());
         }
+        map.remove(slot)
+    };
+
+    if let Some(prev) = previous {
+        let _ = manager.unregister(prev);
     }
 
-    manager
-        .on_shortcut(shortcut, move |app, _shortcut, event| {
-            // 快捷键的按下和松开各回调一次：只在按下时触发。
-            // 若不过滤，松开时会再触发一次，表现为「按住快捷键才有效，一松手就取消」。
-            if event.state() != tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                return;
+    let action = std::sync::Arc::new(action);
+    let action_for_new = action.clone();
+    if let Err(error) = manager.on_shortcut(shortcut, move |app, _shortcut, event| {
+        if event.state() != tauri_plugin_global_shortcut::ShortcutState::Pressed {
+            return;
+        }
+        action_for_new(app);
+    }) {
+        // 注册失败时尽量回滚旧热键，避免两个热键都失效
+        if let Some(prev) = previous {
+            let action_for_rollback = action.clone();
+            if manager
+                .on_shortcut(prev, move |app, _shortcut, event| {
+                    if event.state() != tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        return;
+                    }
+                    action_for_rollback(app);
+                })
+                .is_ok()
+            {
+                registry.lock().unwrap_or_else(|e| e.into_inner()).insert(slot, prev);
             }
-            action(app);
-        })
-        .map_err(|error| format!("注册全局快捷键失败：{error}"))?;
-
-    if let Ok(mut map) = registry.lock() {
-        map.insert(slot, shortcut);
+        }
+        return Err(format!("注册全局快捷键失败（可能已被其他应用占用）：{error}"));
     }
 
-    Ok(())
+    registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(slot, shortcut);
+
+    Ok(canonical)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
+fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<String, String> {
     register_global_shortcut(app, "popup", hotkey, |app| {
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -274,7 +353,7 @@ fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_capture_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<(), String> {
+fn apply_capture_hotkey(app: &tauri::AppHandle, hotkey: &str) -> Result<String, String> {
     register_global_shortcut(app, "capture", hotkey, |app| {
         let handle = app.clone();
         tauri::async_runtime::spawn(async move { capture::start(&handle) });
@@ -358,43 +437,74 @@ async fn save_clipboard_image(
 }
 
 #[tauri::command]
-async fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
-    state.sdk.clear_history().await
+async fn clear_history(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.sdk.clear_history().await?;
+    let _ = tauri::Emitter::emit(&app, "clipboard://updated", ());
+    Ok(())
 }
 
 #[tauri::command]
-async fn delete_history_item(state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    state.sdk.delete_item(id).await
+async fn delete_history_item(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<(), String> {
+    state.sdk.delete_item(id).await?;
+    let _ = tauri::Emitter::emit(&app, "clipboard://updated", ());
+    Ok(())
 }
 
 #[tauri::command]
-async fn delete_history_items(state: State<'_, AppState>, ids: Vec<i64>) -> Result<u64, String> {
-    state.sdk.delete_items(&ids).await
+async fn delete_history_items(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> Result<u64, String> {
+    let deleted = state.sdk.delete_items(&ids).await?;
+    if deleted > 0 {
+        let _ = tauri::Emitter::emit(&app, "clipboard://updated", ());
+    }
+    Ok(deleted)
 }
 
 #[tauri::command]
 async fn delete_history_by_format(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     format: String,
 ) -> Result<u64, String> {
-    state.sdk.delete_by_format(&format).await
+    let deleted = state.sdk.delete_by_format(&format).await?;
+    if deleted > 0 {
+        let _ = tauri::Emitter::emit(&app, "clipboard://updated", ());
+    }
+    Ok(deleted)
 }
 
 #[tauri::command]
 async fn delete_history_by_category(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     category: String,
 ) -> Result<u64, String> {
-    state.sdk.delete_by_category(&category).await
+    let deleted = state.sdk.delete_by_category(&category).await?;
+    if deleted > 0 {
+        let _ = tauri::Emitter::emit(&app, "clipboard://updated", ());
+    }
+    Ok(deleted)
 }
 
 #[tauri::command]
 async fn delete_history_by_date(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     start_ts: i64,
     end_ts: i64,
 ) -> Result<u64, String> {
-    state.sdk.delete_by_date(start_ts, end_ts).await
+    let deleted = state.sdk.delete_by_date(start_ts, end_ts).await?;
+    if deleted > 0 {
+        let _ = tauri::Emitter::emit(&app, "clipboard://updated", ());
+    }
+    Ok(deleted)
 }
 
 #[tauri::command]
@@ -443,17 +553,18 @@ async fn list_favorites(
         .await
 }
 
-/// 多设备同步：取出本地新增的记录，供前端加密后推到中继。
+/// 多设备同步：取出本地新增的记录（支持复合游标 `(since_ts, since_id)`）。
 #[tauri::command]
 async fn sync_export_items(
     state: State<'_, AppState>,
     since_ts: i64,
+    since_id: Option<i64>,
     limit: Option<i64>,
     include_images: Option<bool>,
 ) -> Result<Vec<SyncExportItem>, String> {
     state
         .sdk
-        .sync_export(since_ts, limit, include_images.unwrap_or(false))
+        .sync_export(since_ts, since_id, limit, include_images.unwrap_or(false))
         .await
 }
 
@@ -481,73 +592,75 @@ async fn sync_import_items(
 #[cfg(target_os = "windows")]
 async fn deliver_to_frontmost(app: &tauri::AppHandle) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_V,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
     };
 
-    // 编辑器和面板都要收起：焦点留在自己的任一窗口上，合成的按键都会打空
+    // 趁本应用仍持有前台特权先把焦点还给原窗口，再隐藏面板，避免触发 Windows 前台锁拒绝。
+    let restore_res = window_controller::restore_previous_window();
     window_controller::hide_panels(app);
     tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
-    window_controller::restore_previous_window()?;
+    if restore_res.is_err() {
+        let _ = window_controller::restore_previous_window();
+    }
 
-    // 等待剪贴板写入完成
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(70)).await;
 
-    // 模拟 Ctrl+V 按键
+    // 模拟 Ctrl+V 前先释放用户可能按住的 Shift/Alt/Win，防止拼出 Ctrl+Shift+V 等意外组合
     unsafe {
-        let inputs = [
-            // 按下 Ctrl
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_CONTROL,
-                        wScan: 0,
-                        dwFlags: Default::default(),
-                        time: 0,
-                        dwExtraInfo: 0,
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(8);
+        for vk in [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN] {
+            if (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
                     },
+                });
+            }
+        }
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_CONTROL,
+                    ..Default::default()
                 },
             },
-            // 按下 V
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_V,
-                        wScan: 0,
-                        dwFlags: Default::default(),
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_V,
+                    ..Default::default()
                 },
             },
-            // 释放 V
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_V,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_V,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
                 },
             },
-            // 释放 Ctrl
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_CONTROL,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_CONTROL,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
                 },
             },
-        ];
+        });
 
         let result = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
         if result == 0 {
@@ -558,16 +671,8 @@ async fn deliver_to_frontmost(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// macOS：写入剪贴板 → 隐藏面板并把焦点交还上一个应用 → 模拟 ⌘V。
-///
-/// macOS 没有 Windows 那种"记住前台窗口再抢回来"的可靠做法，改用系统自带的
-/// `hide()`：它会把整个应用藏起来，系统随即把焦点还给上一次的前台应用，
-/// 之后合成的 ⌘V 才会落进用户原本的输入框而不是我们自己。
 #[cfg(target_os = "macos")]
 async fn deliver_to_frontmost(app: &tauri::AppHandle) -> Result<(), String> {
-    // 没有辅助功能权限时系统会静默丢弃合成按键，表现为"点了没反应"。
-    // 这里刻意不隐藏面板：用户必须看到这条提示，才知道要去系统设置里授权。
-    // 内容已经进了剪贴板，此时手动按 ⌘V 依然可用。
     let trusted = macos::has_accessibility_permission();
     clipboard::log_line(&format!("paste: accessibility_trusted={trusted}"));
     if !trusted {
@@ -577,40 +682,23 @@ async fn deliver_to_frontmost(app: &tauri::AppHandle) -> Result<(), String> {
         );
     }
 
-    let self_pid = std::process::id() as i32;
-    clipboard::log_line(&format!(
-        "paste: frontmost_before={:?} self_pid={self_pid}",
-        macos::frontmost_window_owner_pid()
-    ));
-
+    // 仅当主窗口未在前台显示时才调用 app.hide()，避免粘贴顺带把打开的主窗口隐藏掉
+    let main_visible = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
     window_controller::hide_panels(app);
-    let _ = app.hide();
-
-    // 焦点必须真的交还出去，合成的 ⌘V 才会落进用户原本的输入框。
-    // 固定 sleep 在慢一点的情况下会抢跑——按键发给还处于前台的自己，于是"点了没反应"。
-    // 这里改成轮询前台窗口的 pid，确认换台之后再发按键。
-    let mut waited_ms = 0u64;
-    loop {
-        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
-        waited_ms += 20;
-
-        match macos::frontmost_window_owner_pid() {
-            Some(pid) if pid != self_pid => {
-                clipboard::log_line(&format!("paste: focus returned after {waited_ms}ms (pid={pid})"));
-                break;
-            }
-            _ if waited_ms >= 800 => {
-                clipboard::log_line(&format!(
-                    "paste: focus not returned after {waited_ms}ms, frontmost={:?}",
-                    macos::frontmost_window_owner_pid()
-                ));
-                break;
-            }
-            _ => {}
-        }
+    if !main_visible {
+        let _ = app.hide();
     }
 
-    // 前台切换完成后留一点余量，避开目标应用还在处理激活的那一小段时间。
+    // 轮询直到本应用的浮层窗口确实交还 key window 焦点，避免无效的 layer-0 检查
+    let mut waited_ms = 0u64;
+    while window_controller::own_window_is_frontmost(app) && waited_ms < 600 {
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        waited_ms += 20;
+    }
+
     tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
 
     let result = macos::simulate_paste();
@@ -640,8 +728,13 @@ async fn set_clipboard_and_paste(
     deliver_to_frontmost(&app).await
 }
 
-/// 把任意文本写进系统剪贴板（编辑器送出时用，不经过历史记录）。
-fn write_text_to_clipboard(text: &str) -> Result<(), String> {
+/// 把任意文本写进系统剪贴板并抑制监听器回环重录。
+fn write_text_to_clipboard(text: &str, secret: bool) -> Result<(), String> {
+    if secret {
+        clipboard::suppress_next_secret_copy();
+    } else {
+        clipboard::suppress_self_write_text(text);
+    }
     let mut clipboard =
         arboard::Clipboard::new().map_err(|err| format!("写入剪贴板失败：{err}"))?;
     clipboard
@@ -649,17 +742,28 @@ fn write_text_to_clipboard(text: &str) -> Result<(), String> {
         .map_err(|err| format!("写入剪贴板失败：{err}"))
 }
 
-/// 编辑器送出：写入任意文本 → 投递到原应用。
 #[tauri::command]
 async fn paste_text(app: tauri::AppHandle, text: String) -> Result<(), String> {
-    write_text_to_clipboard(&text)?;
+    let to_write = text.clone();
+    tokio::task::spawn_blocking(move || write_text_to_clipboard(&to_write, false))
+        .await
+        .map_err(|err| format!("写入剪贴板线程异常：{err}"))??;
     deliver_to_frontmost(&app).await
 }
 
-/// 编辑器「仅复制」：只写剪贴板，不模拟按键，也不收起面板。
 #[tauri::command]
-fn copy_text(text: String) -> Result<(), String> {
-    write_text_to_clipboard(&text)
+async fn copy_text(text: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || write_text_to_clipboard(&text, false))
+        .await
+        .map_err(|err| format!("写入剪贴板线程异常：{err}"))?
+}
+
+/// 复制敏感文本（如多设备同步码）到系统剪贴板，不录入剪贴板历史且不被同步。
+#[tauri::command]
+async fn copy_secret_text(text: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || write_text_to_clipboard(&text, true))
+        .await
+        .map_err(|err| format!("写入剪贴板线程异常：{err}"))?
 }
 
 /// 取一条记录的完整文本。列表返回的是截断版，编辑器插入素材时必须拿原文。
@@ -750,33 +854,38 @@ async fn get_cursor_position() -> Result<(i32, i32), String> {
 
 #[tauri::command]
 async fn get_hotkey(app: tauri::AppHandle) -> Result<String, String> {
-    // 从配置文件读取快捷键，如果不存在则返回当前平台的默认值
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let config_file = config_dir.join("hotkey.txt");
 
     if config_file.exists() {
-        std::fs::read_to_string(config_file).map_err(|e| e.to_string())
-    } else {
-        Ok(HotkeySpec::default_for_platform().to_string())
+        let raw = std::fs::read_to_string(config_file).unwrap_or_default();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
     }
+    Ok(HotkeySpec::default_for_platform().to_string())
 }
 
 #[tauri::command]
 async fn set_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<(), String> {
-    // 保存快捷键到配置文件
+    // 校验并与截图热键互斥：先校验并注册，成功后再落盘，防止坏配置锁死启动
+    let spec = HotkeySpec::parse(&hotkey)?;
+    let capture_raw = get_capture_hotkey(app.clone()).await.unwrap_or_default();
+    if let Ok(capture_spec) = HotkeySpec::parse(&capture_raw) {
+        if spec.same_combo(&capture_spec) {
+            return Err("快捷面板热键与截图热键不能相同".to_string());
+        }
+    }
+
+    let canonical = apply_hotkey(&app, &hotkey)?;
+
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
-    let config_file = config_dir.join("hotkey.txt");
-
-    std::fs::write(config_file, &hotkey).map_err(|e| e.to_string())?;
-
-    // 立即换绑，不必等下次启动
-    apply_hotkey(&app, &hotkey)
+    std::fs::write(config_dir.join("hotkey.txt"), &canonical).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
-/// 截图快捷键的配置文件。
-///
-/// 和面板热键一样单独存一个文件：两者互不影响，改一个不会动到另一个。
 fn capture_hotkey_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     Ok(config_dir.join("capture_hotkey.txt"))
@@ -786,21 +895,33 @@ fn capture_hotkey_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Str
 async fn get_capture_hotkey(app: tauri::AppHandle) -> Result<String, String> {
     let path = capture_hotkey_path(&app)?;
     if path.exists() {
-        std::fs::read_to_string(path).map_err(|e| e.to_string())
-    } else {
-        Ok(HotkeySpec::default_capture_for_platform().to_string())
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
     }
+    Ok(HotkeySpec::default_capture_for_platform().to_string())
 }
 
 #[tauri::command]
 async fn set_capture_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<(), String> {
+    let spec = HotkeySpec::parse(&hotkey)?;
+    let popup_raw = get_hotkey(app.clone()).await.unwrap_or_default();
+    if let Ok(popup_spec) = HotkeySpec::parse(&popup_raw) {
+        if spec.same_combo(&popup_spec) {
+            return Err("截图热键与快捷面板热键不能相同".to_string());
+        }
+    }
+
+    let canonical = apply_capture_hotkey(&app, &hotkey)?;
+
     let path = capture_hotkey_path(&app)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(path, &hotkey).map_err(|e| e.to_string())?;
-
-    apply_capture_hotkey(&app, &hotkey)
+    std::fs::write(path, &canonical).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 当前是否已被授予「辅助功能」权限（只查询，不弹窗）。
@@ -857,7 +978,10 @@ async fn repair_accessibility_permission(
         let bundle_id = app.config().identifier.clone();
         let mut notes: Vec<String> = Vec::new();
 
-        match macos::reset_accessibility_grant(&bundle_id) {
+        let reset_result = tokio::task::spawn_blocking(move || macos::reset_accessibility_grant(&bundle_id))
+            .await
+            .map_err(|err| format!("重置授权线程异常：{err}"))?;
+        match reset_result {
             Ok(()) => {
                 clipboard::log_line("repair: tccutil reset Accessibility ok");
                 notes.push("已清除旧的授权记录".to_string());
@@ -868,18 +992,22 @@ async fn repair_accessibility_permission(
             }
         }
 
-        // tccd 落盘有一点延迟，紧接着申请才不会被刚删掉的记录干扰
         tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
 
-        let trusted = macos::request_accessibility_permission();
+        let trusted = tokio::task::spawn_blocking(macos::request_accessibility_permission)
+            .await
+            .unwrap_or(false);
         clipboard::log_line(&format!("repair: request_accessibility -> trusted={trusted}"));
         if trusted {
             notes.push("已经获得授权，可以自动粘贴了".to_string());
             return Ok(AccessibilityRepair { trusted, message: notes.join("；") });
         }
 
-        // 还没授权：把设置页直接推到用户面前，省掉自己找入口这一步
-        let opened = macos::open_accessibility_settings().is_ok();
+        let opened = tokio::task::spawn_blocking(macos::open_accessibility_settings)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some();
         notes.push(if opened {
             "请在打开的列表里打开 Xpaste 的开关，回到这里会自动刷新".to_string()
         } else {
@@ -900,10 +1028,12 @@ async fn repair_accessibility_permission(
 
 /// 打开「系统设置 → 隐私与安全性 → 辅助功能」。
 #[tauri::command]
-fn open_accessibility_settings() -> Result<(), String> {
+async fn open_accessibility_settings() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        macos::open_accessibility_settings()
+        tokio::task::spawn_blocking(macos::open_accessibility_settings)
+            .await
+            .map_err(|err| format!("打开系统设置失败：{err}"))?
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -945,14 +1075,28 @@ fn set_dock_visible(app: tauri::AppHandle, visible: bool) -> Result<(), String> 
     Ok(())
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 fn main() {
-    let result = tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_shell::init())
-        // 自动更新：检查远端 latest.json、下载并校验签名、调用安装程序
         .plugin(tauri_plugin_updater::Builder::new().build())
-        // 安装完成后重启应用（Windows 下由安装程序负责重启）
-        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_process::init());
+
+    #[cfg(not(target_os = "windows"))]
+    let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+
+    let result = builder
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&app_data_dir)?;
@@ -965,24 +1109,29 @@ fn main() {
             let sdk = ClipboardSdk::new(pool);
             app.manage(AppState { sdk: sdk.clone() });
             let handle = app.handle().clone();
-            clipboard::start_watcher(handle.clone(), sdk);
+            let handle_for_optimize = app.handle().clone();
+            clipboard::start_watcher(handle, sdk);
 
-            // 图片从「RGBA 原始字节」升级为「PNG 压缩存储」：老库在后台压一遍并回收空间。
-            //
-            // 注意放在独立线程里并延迟启动：PNG 编码是纯 CPU 活，跑在 tokio worker 上
-            // 会和命令处理抢线程，表现为窗口刚打开时点哪都没反应。延迟 12 秒让首屏
-            // 查询先跑完，之后再慢悠悠地压缩，用户基本感知不到。
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(12));
                 tauri::async_runtime::block_on(async move {
                     match db::optimize_image_storage(&optimize_pool, &optimize_path).await {
-                        Ok(report) => clipboard::log_line(&format!(
-                            "storage: image optimize done, converted={} deleted={} size={}MB->{}MB",
-                            report.converted,
-                            report.deleted,
-                            report.size_before / 1_048_576,
-                            report.size_after / 1_048_576
-                        )),
+                        Ok(report) => {
+                            clipboard::log_line(&format!(
+                                "storage: image optimize done, converted={} deleted={} size={}MB->{}MB",
+                                report.converted,
+                                report.deleted,
+                                report.size_before / 1_048_576,
+                                report.size_after / 1_048_576
+                            ));
+                            if report.deleted > 0 {
+                                let _ = tauri::Emitter::emit(
+                                    &handle_for_optimize,
+                                    "clipboard://updated",
+                                    (),
+                                );
+                            }
+                        }
                         Err(error) => {
                             clipboard::log_line(&format!("storage: image optimize failed: {error}"))
                         }
@@ -1015,7 +1164,7 @@ fn main() {
                     macos::has_accessibility_permission()
                 ));
 
-                // Contents/MacOS/paste_app -> Contents/MacOS -> Contents -> Xpaste.app
+                // 签名诊断涉及调用外部 /usr/bin/codesign，放后台线程避免阻塞窗口启动
                 let bundle = std::env::current_exe().ok().and_then(|path| {
                     path.parent()
                         .and_then(|p| p.parent())
@@ -1023,16 +1172,18 @@ fn main() {
                         .map(|p| p.to_path_buf())
                 });
                 if let Some(bundle) = bundle {
-                    clipboard::log_line(&format!(
-                        "startup: bundle={} {}",
-                        bundle.display(),
-                        macos::signing_diagnostics(&bundle)
-                    ));
-                    if bundle.to_string_lossy().starts_with("/Volumes/") {
-                        clipboard::log_line(
-                            "startup: 警告 — 当前从 DMG 卷内直接运行，请先拖进「应用程序」再打开",
-                        );
-                    }
+                    std::thread::spawn(move || {
+                        clipboard::log_line(&format!(
+                            "startup: bundle={} {}",
+                            bundle.display(),
+                            macos::signing_diagnostics(&bundle)
+                        ));
+                        if bundle.to_string_lossy().starts_with("/Volumes/") {
+                            clipboard::log_line(
+                                "startup: 警告 — 当前从 DMG 卷内直接运行，请先拖进「应用程序」再打开",
+                            );
+                        }
+                    });
                 }
             }
 
@@ -1068,60 +1219,36 @@ fn main() {
                 tray_builder = tray_builder.show_menu_on_left_click(false);
             }
 
-            let tray = tray_builder
-                .on_menu_event(move |_app, event| {
-                    println!("Tray menu event: {:?}", event.id);
-                    match event.id.as_ref() {
-                        "show" => {
-                            println!("Menu: Show main window");
-                            if let Some(window) = app_handle_for_menu.get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
-                        }
-                        "capture" => {
-                            capture::start(&app_handle_for_menu);
-                        }
-                        "quit" => {
-                            println!("Menu: Quit application");
-                            std::process::exit(0);
-                        }
-                        _ => {}
+            let _tray = tray_builder
+                .on_menu_event(move |_app, event| match event.id.as_ref() {
+                    "show" => {
+                        show_main_window(&app_handle_for_menu);
                     }
+                    "capture" => {
+                        capture::start(&app_handle_for_menu);
+                    }
+                    "quit" => {
+                        keyboard_hook::unregister_hotkey();
+                        app_handle_for_menu.exit(0);
+                    }
+                    _ => {}
                 })
                 .on_tray_icon_event(move |_tray, event| {
-                    println!("Tray icon event: {:?}", event);
-                    match event {
-                        tauri::tray::TrayIconEvent::Click {
-                            button: tauri::tray::MouseButton::Left,
-                            ..
-                        } => {
-                            println!("Tray icon left clicked");
-                            if let Some(window) = app_handle_for_click.get_webview_window("main") {
-                                println!("Showing main window");
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
-                        }
-                        tauri::tray::TrayIconEvent::Click {
-                            button: tauri::tray::MouseButton::Right,
-                            ..
-                        } => {
-                            println!("Tray icon right clicked - menu should appear");
-                            // 在某些系统上，右键会自动显示菜单
-                            // 如果不自动显示，可以尝试手动触发
-                        }
-                        _ => {}
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(&app_handle_for_click);
                     }
                 })
                 .build(app)?;
 
-            println!("Tray icon created successfully with ID: {:?}", tray.id());
-
             // 主窗口关闭事件处理：隐藏而不是退出
             if let Some(main_window) = app.get_webview_window("main") {
                 let window = main_window.clone();
-                let _ = main_window.on_window_event(move |event| {
+                main_window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
                         let _ = window.hide();
@@ -1155,22 +1282,19 @@ fn main() {
                 }
             }
 
-            // Popup窗口关闭事件处理：隐藏而不是销毁
             if let Some(popup_window) = app.get_webview_window("popup") {
                 let window = popup_window.clone();
-                let _ = popup_window.on_window_event(move |event| {
+                popup_window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        println!("Popup close requested, hiding instead");
                         api.prevent_close();
                         let _ = window.hide();
                     }
                 });
             }
 
-            // 编辑器窗口同理：它会被反复开关，销毁后重建 WebView 有明显延迟
             if let Some(editor_window) = app.get_webview_window("editor") {
                 let window = editor_window.clone();
-                let _ = editor_window.on_window_event(move |event| {
+                editor_window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
                         let _ = window.hide();
@@ -1178,47 +1302,45 @@ fn main() {
                 });
             }
 
-            // 截图浮层同理：收起时只隐藏，冻结帧由 capture 模块自己丢弃
+            // 截图浮层关闭时同步调用 capture::cancel 释放几十 MB 的冻结帧内存
             if let Some(capture_window) = app.get_webview_window("capture") {
-                let window = capture_window.clone();
-                let _ = capture_window.on_window_event(move |event| {
+                let app_for_capture_close = app.handle().clone();
+                capture_window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let _ = window.hide();
+                        capture::cancel(&app_for_capture_close);
                     }
                 });
             }
 
-            // 注册全局快捷键
-            //
-            // 读取保存的配置；空值以及历史上的 Windows 默认值都回落到当前平台默认键
-            // ——在 macOS 上沿用 Win+V 等于抢占系统 ⌘V，会把所有应用的粘贴都劫走。
+            // 注册全局快捷键：非法配置回落默认值，注册冲突只记录并提示前端，绝不导致启动崩溃死循环
             let config_dir = app.path().app_config_dir()?;
             std::fs::create_dir_all(&config_dir)?;
             let config_file = config_dir.join("hotkey.txt");
             let saved_hotkey = std::fs::read_to_string(&config_file).unwrap_or_default();
             let trimmed_hotkey = saved_hotkey.trim();
 
-            let needs_platform_default = trimmed_hotkey.is_empty()
-                || trimmed_hotkey == "Alt+V"
+            let invalid_or_unsafe = trimmed_hotkey.is_empty()
+                || HotkeySpec::parse(trimmed_hotkey).is_err()
                 || (cfg!(target_os = "macos") && trimmed_hotkey == "Win+V");
 
-            let hotkey_str = if needs_platform_default {
+            let hotkey_str = if invalid_or_unsafe {
                 let default_hotkey = HotkeySpec::default_for_platform().to_string();
-                std::fs::write(&config_file, &default_hotkey)?;
+                let _ = std::fs::write(&config_file, &default_hotkey);
                 default_hotkey
             } else {
                 trimmed_hotkey.to_string()
             };
 
-            apply_hotkey(app.handle(), &hotkey_str)
-                .map_err(|error| format!("注册快捷键失败：{error}"))?;
+            let mut hotkey_warnings: Vec<String> = Vec::new();
+            if let Err(error) = apply_hotkey(app.handle(), &hotkey_str) {
+                let msg = format!("快捷面板热键 ({hotkey_str}) 注册失败：{error}，请在「设置 → 通用」重新绑定");
+                clipboard::log_line(&format!("hotkey: {msg}"));
+                hotkey_warnings.push(msg);
+            }
 
-            // 自测入口：设置环境变量 XPASTE_DEBUG_CAPTURE=1 时，启动后自动进入一次截图。
-            // 截图链路依赖 macOS 的 TCC 授权，出问题时最费劲的是"没法稳定复现"——
-            // 全局热键没法用脚本模拟，这个入口让浮层的显示问题可以直接从日志里看。
-            // 不设这个变量时完全没有副作用。
-            if std::env::var("XPASTE_DEBUG_CAPTURE").is_ok() {
+            #[cfg(debug_assertions)]
+            if std::env::var("XPASTE_DEBUG_CAPTURE").as_deref() == Ok("1") {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(2500));
@@ -1226,13 +1348,12 @@ fn main() {
                 });
             }
 
-            // 截图热键：独立的一份配置，空值回落到平台默认键。
             let capture_hotkey_file = config_dir.join("capture_hotkey.txt");
             let saved_capture_hotkey =
                 std::fs::read_to_string(&capture_hotkey_file).unwrap_or_default();
             let capture_hotkey_str = {
                 let trimmed = saved_capture_hotkey.trim();
-                if trimmed.is_empty() {
+                if trimmed.is_empty() || HotkeySpec::parse(trimmed).is_err() {
                     let default_hotkey = HotkeySpec::default_capture_for_platform().to_string();
                     let _ = std::fs::write(&capture_hotkey_file, &default_hotkey);
                     default_hotkey
@@ -1241,8 +1362,20 @@ fn main() {
                 }
             };
 
-            apply_capture_hotkey(app.handle(), &capture_hotkey_str)
-                .map_err(|error| format!("注册截图快捷键失败：{error}"))?;
+            if let Err(error) = apply_capture_hotkey(app.handle(), &capture_hotkey_str) {
+                let msg = format!("截图快捷键 ({capture_hotkey_str}) 注册失败：{error}，请在「设置 → 通用」重新绑定");
+                clipboard::log_line(&format!("hotkey: {msg}"));
+                hotkey_warnings.push(msg);
+            }
+
+            if !hotkey_warnings.is_empty() {
+                let handle = app.handle().clone();
+                let combined = hotkey_warnings.join("；");
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let _ = tauri::Emitter::emit(&handle, "hotkey://warning", combined);
+                });
+            }
 
             // macOS 的 Dock 图标：默认隐藏，只留顶部菜单栏的状态项。
             //
@@ -1271,6 +1404,7 @@ fn main() {
             set_clipboard_and_paste,
             paste_text,
             copy_text,
+            copy_secret_text,
             get_item_text,
             open_editor,
             close_editor,
@@ -1320,7 +1454,6 @@ fn main() {
             lan_sync::lan_sync_peers,
             lan_sync::lan_sync_publish,
             lan_sync::lan_sync_take,
-            lan_sync::lan_sync_pending,
             lan_sync::lan_sync_error,
             lan_sync::lan_sync_probe,
             lan_sync::lan_sync_add_peer,
@@ -1329,8 +1462,29 @@ fn main() {
             lan_sync::lan_sync_diagnose,
             lan_sync::device_label
         ])
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .run(tauri::generate_context!());
     keyboard_hook::unregister_hotkey();
     result.expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_modifierless_or_invalid_hotkeys() {
+        assert!(HotkeySpec::parse("").is_err());
+        assert!(HotkeySpec::parse("V").is_err());
+        assert!(HotkeySpec::parse("F1").is_err());
+        assert!(HotkeySpec::parse("Ctrl+Space").is_err());
+        assert!(HotkeySpec::parse("Ctrl+A+B").is_err());
+    }
+
+    #[test]
+    fn parses_valid_hotkeys_and_normalizes() {
+        let spec = HotkeySpec::parse("ctrl + shift + v").expect("合法快捷键");
+        assert!(spec.ctrl && spec.shift && !spec.alt && !spec.meta);
+        assert_eq!(spec.letter, 'V');
+        assert_eq!(spec.canonical(), "Ctrl+Shift+V");
+    }
 }

@@ -29,7 +29,7 @@ pub fn toggle_popup(app: &AppHandle) -> Result<(), String> {
     }
 
     #[cfg(target_os = "windows")]
-    remember_foreground_window(&window);
+    remember_foreground_window(app);
 
     let (x, y) = popup_position(&window);
     apply_popup_position(&window, x, y)?;
@@ -49,46 +49,6 @@ pub fn toggle_popup(app: &AppHandle) -> Result<(), String> {
     // 这里必须用广播 emit：前端 listen() 默认把目标注册为 Any，而 emit_to 走的是
     // AnyLabel 标签匹配，Any 候选不会被命中，指定标签反而收不到事件。
     let _ = tauri::Emitter::emit(app, "popup://shown", ());
-    Ok(())
-}
-
-/// 调整快捷面板尺寸。
-///
-/// 早期的编辑态是把面板本身拉宽（360×500 → 760×560），那套做法有两个毛病：
-/// macOS 上 tao 的 `set_size` 走 `DispatchQueue::main().exec_async`，命令返回时
-/// 外框还是旧值，得轮询等它生效；即便等到了，用户也会看到窗口先向右下长出去、
-/// 再整体跳到鼠标处。现在编辑改成独立的 editor 窗口，面板尺寸固定，这里自然
-/// 也就不需要了。
-///
-/// 保留这个函数是因为主窗口仍有程序化改尺寸的可能，但快捷面板已经不调用。
-#[allow(dead_code)]
-pub async fn resize_popup(app: &AppHandle, width: f64, height: f64) -> Result<(), String> {
-    let window = app
-        .get_webview_window("popup")
-        .ok_or_else(|| "快捷窗口不存在".to_string())?;
-    window
-        .set_size(tauri::LogicalSize::new(width, height))
-        .map_err(|error| error.to_string())?;
-
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let scale = if scale > 0.0 { scale } else { 1.0 };
-    for _ in 0..30 {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        if let Ok(size) = window.outer_size() {
-            let applied_width = f64::from(size.width) / scale;
-            let applied_height = f64::from(size.height) / scale;
-            if (applied_width - width).abs() < 2.0 && (applied_height - height).abs() < 2.0 {
-                break;
-            }
-        }
-    }
-
-    let (x, y) = popup_position(&window);
-    apply_popup_position(&window, x, y)?;
-    let (corrected_x, corrected_y) = popup_position(&window);
-    if (corrected_x, corrected_y) != (x, y) {
-        apply_popup_position(&window, corrected_x, corrected_y)?;
-    }
     Ok(())
 }
 
@@ -148,25 +108,36 @@ pub fn open_editor(app: &AppHandle) -> Result<(), String> {
         .unwrap_or(500.0);
     let height = if height > 1.0 { height } else { 500.0 };
 
-    editor
-        .set_size(tauri::LogicalSize::new(EDITOR_WIDTH, height))
-        .map_err(|error| error.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        let (x, y, phys_w, phys_h) = editor_position_physical(&popup, EDITOR_WIDTH, height, scale);
+        editor
+            .set_position(tauri::PhysicalPosition::new(x, y))
+            .map_err(|error| error.to_string())?;
+        editor
+            .set_size(tauri::PhysicalSize::new(phys_w, phys_h))
+            .map_err(|error| error.to_string())?;
+    }
 
-    let (x, y) = editor_position(&popup, EDITOR_WIDTH, height, scale);
-    editor
-        .set_position(tauri::LogicalPosition::new(x, y))
-        .map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        editor
+            .set_size(tauri::LogicalSize::new(EDITOR_WIDTH, height))
+            .map_err(|error| error.to_string())?;
+        let (x, y) = editor_position(&popup, EDITOR_WIDTH, height, scale);
+        editor
+            .set_position(tauri::LogicalPosition::new(x, y))
+            .map_err(|error| error.to_string())?;
+    }
 
     editor.show().map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = editor.set_focus();
     let _ = tauri::Emitter::emit(app, "editor://opened", ());
     Ok(())
 }
 
 /// 关闭编辑器窗口，把键盘焦点还给快捷面板。
-///
-/// 不用 `set_focus`：macOS 上它会走 `activateIgnoringOtherApps`，激活应用会让
-/// 系统切回应用所在的桌面空间。面板本身是 nonactivating panel，`show()` 内部的
-/// makeKeyAndOrderFront 足以让它重新成为 key window。
 pub fn close_editor(app: &AppHandle) -> Result<(), String> {
     let editor = app
         .get_webview_window("editor")
@@ -176,6 +147,8 @@ pub fn close_editor(app: &AppHandle) -> Result<(), String> {
     if let Some(popup) = app.get_webview_window("popup") {
         if popup.is_visible().unwrap_or(false) {
             let _ = popup.show();
+            #[cfg(not(target_os = "macos"))]
+            let _ = popup.set_focus();
         }
     }
     Ok(())
@@ -195,8 +168,10 @@ pub fn set_editor_sidebar(app: &AppHandle, open: bool) -> Result<(), String> {
     let position = editor.outer_position().map_err(|error| error.to_string())?;
     let size = editor.outer_size().map_err(|error| error.to_string())?;
     let left = f64::from(position.x) / scale;
-    let top = f64::from(position.y) / scale;
     let right = left + f64::from(size.width) / scale;
+    #[cfg(not(target_os = "windows"))]
+    let top = f64::from(position.y) / scale;
+    #[cfg(not(target_os = "windows"))]
     let height = {
         let value = f64::from(size.height) / scale;
         if value > 1.0 {
@@ -220,15 +195,33 @@ pub fn set_editor_sidebar(app: &AppHandle, open: bool) -> Result<(), String> {
         // 收起就是回到默认宽度，不需要钳制：窗口本来就在屏幕里，只会变小。
         EDITOR_WIDTH
     };
-    let next_left = if grow_left { right - width } else { left };
+    #[cfg(target_os = "windows")]
+    {
+        let next_width_px = (width * scale).round().max(1.0) as u32;
+        let height_px = size.height.max(1);
+        let next_left_px = if grow_left {
+            position.x + size.width as i32 - next_width_px as i32
+        } else {
+            position.x
+        };
+        editor
+            .set_position(tauri::PhysicalPosition::new(next_left_px, position.y))
+            .map_err(|error| error.to_string())?;
+        editor
+            .set_size(tauri::PhysicalSize::new(next_width_px, height_px))
+            .map_err(|error| error.to_string())?;
+    }
 
-    editor
-        .set_size(tauri::LogicalSize::new(width, height))
-        .map_err(|error| error.to_string())?;
-    // 有的平台改尺寸是绕中心缩放，改完再把固定边放回原处，保证只有一条边在动。
-    editor
-        .set_position(tauri::LogicalPosition::new(next_left, top))
-        .map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        let next_left = if grow_left { right - width } else { left };
+        editor
+            .set_size(tauri::LogicalSize::new(width, height))
+            .map_err(|error| error.to_string())?;
+        editor
+            .set_position(tauri::LogicalPosition::new(next_left, top))
+            .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -249,10 +242,11 @@ fn clamp_growth(editor: &tauri::WebviewWindow, edge: f64, target: f64, grow_left
     let Some(monitor) = editor.current_monitor().ok().flatten() else {
         return target;
     };
+    let area = monitor.work_area();
     let area_scale = positive_scale(monitor.scale_factor());
-    let area_left = f64::from(monitor.position().x) / area_scale;
+    let area_left = f64::from(area.position.x) / area_scale;
     let area_right =
-        (f64::from(monitor.position().x) + f64::from(monitor.size().width)) / area_scale;
+        (f64::from(area.position.x) + f64::from(area.size.width)) / area_scale;
     let available = if grow_left {
         edge - area_left - SCREEN_EDGE_MARGIN
     } else {
@@ -272,7 +266,61 @@ pub fn hide_panels(app: &AppHandle) {
     }
 }
 
-/// 计算编辑器窗口在屏幕上的逻辑坐标。
+/// Windows：在物理像素坐标系中计算编辑器位置与尺寸，彻底避免混合 DPI 多屏换算漂移。
+#[cfg(target_os = "windows")]
+fn editor_position_physical(
+    popup: &tauri::WebviewWindow,
+    logical_width: f64,
+    logical_height: f64,
+    scale: f64,
+) -> (i32, i32, u32, u32) {
+    let phys_w = (logical_width * scale).round().max(1.0) as i32;
+    let phys_h = (logical_height * scale).round().max(1.0) as i32;
+    let gap = (PANEL_GAP * scale).round() as i32;
+
+    let (Ok(position), Ok(size)) = (popup.outer_position(), popup.outer_size()) else {
+        return (100, 100, phys_w as u32, phys_h as u32);
+    };
+
+    let panel_left = position.x;
+    let panel_top = position.y;
+    let panel_width = size.width as i32;
+    let panel_height = size.height as i32;
+
+    let Some(monitor) = popup.current_monitor().ok().flatten() else {
+        return (panel_left + panel_width + gap, panel_top, phys_w as u32, phys_h as u32);
+    };
+    let area = monitor.work_area();
+    let area_left = area.position.x;
+    let area_top = area.position.y;
+    let area_right = area.position.x + area.size.width as i32;
+    let area_bottom = area.position.y + area.size.height as i32;
+
+    let right = panel_left + panel_width + gap;
+    let left = panel_left - gap - phys_w;
+    let x = if right + phys_w <= area_right {
+        right
+    } else if left >= area_left {
+        left
+    } else {
+        let below = panel_top + panel_height + gap;
+        if below + phys_h <= area_bottom {
+            return (
+                panel_left.clamp(area_left, (area_right - phys_w).max(area_left)),
+                below,
+                phys_w as u32,
+                phys_h as u32,
+            );
+        }
+        (area_right - phys_w).max(area_left)
+    };
+
+    let y = panel_top.clamp(area_top, (area_bottom - phys_h).max(area_top));
+    (x, y, phys_w as u32, phys_h as u32)
+}
+
+/// 计算编辑器窗口在屏幕上的逻辑坐标（macOS / Linux）。
+#[cfg(not(target_os = "windows"))]
 fn editor_position(
     popup: &tauri::WebviewWindow,
     width: f64,
@@ -350,20 +398,33 @@ pub fn restore_previous_window() -> Result<(), String> {
         .map_err(|_| "前台窗口状态读取失败".to_string())?
         .take();
     if let Some(handle) = handle {
-        let restored = unsafe { SetForegroundWindow(HWND(handle as *mut _)) };
-        if !restored.as_bool() {
-            return Err("恢复原窗口焦点失败".to_string());
+        let target = HWND(handle as *mut _);
+        let current = unsafe { GetForegroundWindow() };
+        if current != target {
+            let restored = unsafe { SetForegroundWindow(target) };
+            // 某些情况下系统已在隐藏窗口后自动切回目标窗口，再核对一次实际前台句柄
+            if !restored.as_bool() && unsafe { GetForegroundWindow() } != target {
+                return Err("恢复原窗口焦点失败".to_string());
+            }
         }
     }
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn remember_foreground_window(window: &tauri::WebviewWindow) {
+fn remember_foreground_window(app: &AppHandle) {
     let foreground = unsafe { GetForegroundWindow() };
-    let popup_handle = window.hwnd().ok().map(|handle| handle.0 as isize);
+    if foreground.is_invalid() {
+        return;
+    }
     let foreground_handle = foreground.0 as isize;
-    if !foreground.is_invalid() && popup_handle != Some(foreground_handle) {
+    // 排除本应用所有窗口（main/popup/editor/capture），避免把自己的编辑器记成目标窗口
+    let is_own = ["main", "popup", "editor", "capture"].iter().any(|label| {
+        app.get_webview_window(label)
+            .and_then(|w| w.hwnd().ok())
+            .is_some_and(|h| h.0 as isize == foreground_handle)
+    });
+    if !is_own {
         if let Ok(mut state) = PREVIOUS_WINDOW.get_or_init(|| Mutex::new(None)).lock() {
             *state = Some(foreground_handle);
         }
@@ -422,16 +483,15 @@ fn popup_position(window: &tauri::WebviewWindow) -> (i32, i32) {
         .flatten()
         .or_else(|| window.current_monitor().ok().flatten())
         .map(|monitor| {
+            let area = monitor.work_area();
             let scale = positive_scale(monitor.scale_factor());
-            let position = monitor.position();
-            let size = monitor.size();
-            let left = f64::from(position.x) / scale;
-            let top = f64::from(position.y) / scale;
+            let left = f64::from(area.position.x) / scale;
+            let top = f64::from(area.position.y) / scale;
             (
                 left,
                 top,
-                left + f64::from(size.width) / scale,
-                top + f64::from(size.height) / scale,
+                left + f64::from(area.size.width) / scale,
+                top + f64::from(area.size.height) / scale,
             )
         });
 

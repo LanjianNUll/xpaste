@@ -1,50 +1,49 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, watch } from "vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { StarFilled } from "@element-plus/icons-vue";
 import type { ClipboardItem } from "@/types";
 import {
   fetchFavorites,
-  getClipboardImage,
   removeFavorite,
   setClipboard,
   subscribeClipboardUpdates
 } from "@/services/api";
-import { openImageViewer } from "@/services/imageViewer";
+import {
+  formatSmartTime,
+  itemTypeLabel,
+  previewClipboardImage,
+  safeCssColor,
+  shortPreview
+} from "@/utils/clipboardFormat";
+import HighlightedText from "@/components/HighlightedText.vue";
 import LazyClipboardImage from "@/components/LazyClipboardImage.vue";
 
 const query = ref("");
 const items = ref<ClipboardItem[]>([]);
 const loading = ref(false);
 
-const categoryLabel: Record<ClipboardItem["category"], string> = {
-  link: "链接",
-  image: "图片",
-  text: "文本",
-  file: "文件",
-  folder: "文件夹"
-};
-
-const formatLabel: Record<ClipboardItem["format"], string> = {
-  text: "文本",
-  image: "图片",
-  html: "HTML",
-  file: "文件",
-  color: "颜色"
-};
-
 const debounceHandle = ref<number | null>(null);
 const unlistenHandle = ref<(() => void) | null>(null);
+let loadRequestId = 0;
 
 /** 收藏列表展示的是收藏时间（后端把 favorited_at 映射到 createdAt）。 */
 async function loadFavorites() {
+  const requestId = ++loadRequestId;
   loading.value = true;
   try {
-    items.value = await fetchFavorites(query.value);
-  } catch (err) {
-    ElMessage.error("加载收藏失败，请稍后重试。");
+    const result = await fetchFavorites(query.value);
+    if (requestId === loadRequestId) {
+      items.value = result;
+    }
+  } catch {
+    if (requestId === loadRequestId) {
+      ElMessage.error("加载收藏失败，请稍后重试。");
+    }
   } finally {
-    loading.value = false;
+    if (requestId === loadRequestId) {
+      loading.value = false;
+    }
   }
 }
 
@@ -53,7 +52,8 @@ function scheduleLoad() {
     window.clearTimeout(debounceHandle.value);
   }
   debounceHandle.value = window.setTimeout(() => {
-    loadFavorites();
+    debounceHandle.value = null;
+    void loadFavorites();
   }, 300);
 }
 
@@ -61,99 +61,44 @@ async function handleItemClick(item: ClipboardItem) {
   try {
     await setClipboard(item.id, "favorite");
     ElMessage.success("已写入剪贴板，可直接粘贴。");
-  } catch (err) {
+  } catch {
     ElMessage.error("写入剪贴板失败。");
   }
 }
 
 async function handleUnfavorite(item: ClipboardItem) {
   try {
+    await ElMessageBox.confirm(
+      "确定要移除这条收藏快照吗？如果原历史记录已被清空，移除后将无法恢复。",
+      "取消收藏",
+      {
+        type: "warning",
+        confirmButtonText: "移除",
+        cancelButtonText: "取消"
+      }
+    );
+  } catch {
+    return;
+  }
+
+  try {
     await removeFavorite(item.id);
     ElMessage.success("已取消收藏");
     await loadFavorites();
-  } catch (err) {
+  } catch {
     ElMessage.error("取消收藏失败。");
   }
 }
 
-/** 点击收藏里的图片缩略图：按收藏快照读取原图并打开全局预览。 */
 async function handleImageClick(item: ClipboardItem) {
-  try {
-    const data = await getClipboardImage(item.id, true, "favorite");
-    if (!data) {
-      ElMessage.warning("图片已失效或读取失败。");
-      return;
-    }
-    openImageViewer(`data:image/png;base64,${data}`, `收藏图片_${formatTime(item.createdAt).replace(":", "")}`);
-  } catch (err) {
-    ElMessage.error("读取图片失败。");
-  }
-}
-
-function formatTime(ts: number) {
-  const date = new Date(ts);
-  return `${date.getHours().toString().padStart(2, "0")}:${date
-    .getMinutes()
-    .toString()
-    .padStart(2, "0")}`;
-}
-
-function escapeHtml(input: string) {
-  return input
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/\"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function highlightText(text: string, keyword: string) {
-  const safe = escapeHtml(text);
-  if (!keyword.trim()) return safe;
-  const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return safe.replace(new RegExp(escaped, "gi"), (match) => `<mark>${match}</mark>`);
-}
-
-function shortPreview(item: ClipboardItem) {
-  if (item.format === "image") {
-    return "[图片]";
-  }
-  if (item.format === "file") {
-    return filePreview(item);
-  }
-  if (item.format === "color") {
-    return item.color ?? item.text ?? "[颜色]";
-  }
-  return item.text ?? item.html ?? "";
-}
-
-function filePreview(item: ClipboardItem) {
-  const paths = (item.text ?? item.filePath ?? "")
-    .split(/\r?\n/)
-    .map((path) => path.trim())
-    .filter(Boolean);
-  if (paths.length === 0) {
-    return "[文件]";
-  }
-  if (paths.length === 1) {
-    return paths[0];
-  }
-  return `${paths[0]} 等 ${paths.length} 个路径`;
-}
-
-/** 类型文案：文件夹单独展示，其余沿用「分类 / 格式」 */
-function itemTypeLabel(item: ClipboardItem) {
-  if (item.category === "folder") {
-    return "文件夹";
-  }
-  return `${categoryLabel[item.category]} / ${formatLabel[item.format]}`;
+  await previewClipboardImage(item, "favorite", "收藏图片");
 }
 
 onMounted(async () => {
   await loadFavorites();
   try {
     unlistenHandle.value = await subscribeClipboardUpdates(() => {
-      loadFavorites();
+      void loadFavorites();
     });
   } catch (err) {
     console.error("clipboard://updated listener failed for favorites", err);
@@ -163,10 +108,9 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   if (debounceHandle.value != null) {
     window.clearTimeout(debounceHandle.value);
+    debounceHandle.value = null;
   }
-  if (unlistenHandle.value) {
-    unlistenHandle.value();
-  }
+  unlistenHandle.value?.();
 });
 
 watch(query, scheduleLoad);
@@ -187,12 +131,15 @@ watch(query, scheduleLoad);
           <span style="font-size: 12px; color: var(--muted)">{{ items.length }} 条</span>
         </div>
       </div>
-      <div class="panel-body">
+      <div class="panel-body" v-loading="loading && items.length === 0">
         <div
           v-for="item in items"
           :key="item.id"
           class="history-item"
+          role="button"
+          tabindex="0"
           @click="handleItemClick(item)"
+          @keydown.enter.prevent="handleItemClick(item)"
         >
           <div class="history-meta">
             <span>{{ itemTypeLabel(item) }}</span>
@@ -210,19 +157,32 @@ watch(query, scheduleLoad);
                 class="source-device"
                 :title="`这一条来自 ${item.sourceDevice}`"
               >{{ item.sourceDevice }}</span>
-              <span>{{ formatTime(item.createdAt) }}</span>
+              <span>{{ formatSmartTime(item.createdAt) }}</span>
+              <button
+                v-if="item.format === 'image'"
+                type="button"
+                class="inline-preview-btn"
+                title="放大查看原图"
+                @click.stop="handleImageClick(item)"
+              >
+                预览
+              </button>
             </span>
           </div>
-          <div
-            v-if="item.format === 'image'"
-            class="history-image-preview"
-            title="点击查看大图"
-            @click.stop="handleImageClick(item)"
-          >
+          <div v-if="item.format === 'image'" class="history-image-preview">
             <LazyClipboardImage :item-id="item.id" source="favorite" class="thumbnail" alt="预览" />
-            <span class="image-expand-hint">点击查看大图</span>
           </div>
-          <div v-else class="history-preview" v-html="highlightText(shortPreview(item), query)" />
+          <div v-else-if="item.format === 'color'" class="history-preview color-preview-row">
+            <span
+              v-if="safeCssColor(item.color || item.text)"
+              class="inline-color-swatch"
+              :style="{ backgroundColor: safeCssColor(item.color || item.text) ?? undefined }"
+            />
+            <HighlightedText :text="shortPreview(item)" :keyword="query" />
+          </div>
+          <div v-else class="history-preview">
+            <HighlightedText :text="shortPreview(item)" :keyword="query" />
+          </div>
         </div>
         <el-empty
           v-if="!loading && items.length === 0"
@@ -248,5 +208,35 @@ watch(query, scheduleLoad);
   display: flex;
   gap: 12px;
   align-items: center;
+}
+
+.inline-preview-btn {
+  padding: 0 6px;
+  border: 1px solid var(--stroke-strong);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.inline-preview-btn:hover {
+  background: var(--hover-bg);
+  border-color: var(--accent);
+}
+
+.color-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inline-color-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--stroke-strong);
+  flex-shrink: 0;
 }
 </style>

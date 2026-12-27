@@ -1,11 +1,8 @@
 {
   "identifier": "main-capability",
-  "description": "Allow main window to use core APIs and listen to events.",
+  "description": "Permissions for the main management window.",
   "windows": [
-    "main",
-    "popup",
-    "editor",
-    "capture"
+    "main"
   ],
   "permissions": [
     "core:default",
@@ -21,11 +18,11 @@
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:app:allow-version",
-    "updater:default",
-    "process:default",
     "core:tray:default",
     "core:menu:default",
-    "shell:default",
+    "autostart:default",
+    "updater:default",
+    "process:default",
     "shell:allow-open"
   ]
 }

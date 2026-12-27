@@ -2,7 +2,7 @@ name: Release
 
 # 发版触发方式（三种任选）：
 #   1. 改好版本号推到 main —— 版本号和上次发过的不同才会发版（推荐日常用法）
-#   2. 直接推 tag，例如：git tag v2.0.8 && git push origin v2.0.8
+#   2. 直接推 tag，例如：git tag v2.5.5 && git push origin v2.5.5
 #   3. 在 Actions 页面手动 Run workflow（可勾选强制重发同一版本）
 on:
   push:
@@ -15,17 +15,15 @@ on:
         type: boolean
         default: false
 
-# 创建 Release / 上传产物需要写权限
 permissions:
   contents: write
 
-# 同一个分支/标签的发版任务排队执行，避免两个 Release 抢同一个 tag
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  # ── 1. 读版本号，判断这次要不要发版 ───────────────────────────────
+  # ── 1. 前端校验 + 读版本号，判断这次要不要发版 ────────────────────
   version:
     runs-on: ubuntu-latest
     outputs:
@@ -35,6 +33,24 @@ jobs:
       release_state: ${{ steps.meta.outputs.release_state }}
     steps:
       - uses: actions/checkout@v5
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 10
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: 安装前端依赖并执行类型检查与单元测试
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          pnpm run build
 
       - name: 校验版本号并判断是否需要发版
         id: meta
@@ -54,7 +70,6 @@ jobs:
           fi
 
           tag="v$version"
-          # tag 触发时，tag 名必须和代码里的版本号一致，否则会发出一个版本号对不上的 Release
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "$tag" ]; then
             echo "::error::tag ${GITHUB_REF_NAME:-} 与代码里的版本 $tag 不一致，请先对齐版本号再打 tag。"
             exit 1
@@ -77,10 +92,6 @@ jobs:
             echo "发现新版本 $tag，开始构建"
           fi
 
-          # 同名 Release 的状态，决定构建时新建草稿还是原地更新（见 tauri-action 步骤）：
-          #   draft     上次发版中断留下的草稿，继续往里补产物
-          #   published 版本已正式发布（强制重发场景），产物直接更新到它上面
-          #   none      全新版本
           has_draft=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
             --jq ".[] | select(.draft == true and .tag_name == \"$tag\") | .tag_name")
           if [ -n "$has_draft" ]; then
@@ -91,7 +102,7 @@ jobs:
             echo "release_state=none" >> "$GITHUB_OUTPUT"
           fi
 
-  # ── 2. 构建 Windows 安装包 + 便携版 + 自动更新包，并发布 ──────────
+  # ── 2. 构建 Windows 安装包 + 便携版 + 自动更新包 ───────────────────
   release:
     needs: version
     if: needs.version.outputs.should_release == 'true'
@@ -99,10 +110,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          # 生成更新日志要读两个 tag 之间的提交，需要完整历史
           fetch-depth: 0
 
-      # pnpm 必须装在 setup-node 之前，setup-node 的 pnpm 缓存才能生效
       - name: 安装 pnpm
         uses: pnpm/action-setup@v5
         with:
@@ -127,9 +136,15 @@ jobs:
       - name: 安装前端依赖
         run: pnpm install --frozen-lockfile
 
-      # 自动更新包必须用私钥签名，客户端才会安装。
-      # 这里先拿一个临时文件试签一次：密钥/密码有问题就早点说清楚，
-      # 不至于等二十多分钟编译完才报错；没配好则只出安装包并给警告。
+      - name: 运行 Rust 单元测试
+        shell: pwsh
+        run: |
+          Push-Location src-tauri
+          cargo test
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
+
       - name: 检查自动更新的签名配置
         id: signing
         shell: pwsh
@@ -163,14 +178,11 @@ jobs:
             'args=--bundles nsis --config {"bundle":{"createUpdaterArtifacts":true}}' >> $env:GITHUB_OUTPUT
           }
 
-      # 更新日志：优先用 release-notes/<版本>.md（手写，质量更好），
-      # 没有就调用 scripts/gen-release-notes.mjs 按「上次发版 tag → HEAD」的提交结构化生成
       - name: 准备更新日志
         id: notes
         shell: pwsh
         run: |
           $version = "${{ needs.version.outputs.version }}"
-          $tag = "${{ needs.version.outputs.tag }}"
           $noteFile = "release-notes/$version.md"
 
           if (Test-Path $noteFile) {
@@ -187,8 +199,6 @@ jobs:
           $body >> $env:GITHUB_OUTPUT
           "__NOTES_EOF__" >> $env:GITHUB_OUTPUT
 
-      # tauri-action 执行 tauri build：先把 Release 建成草稿并挂上安装包，
-      # 生成更新日志后再一次性正式发布
       - name: 构建并上传安装包到 Release（草稿）
         uses: tauri-apps/tauri-action@v0
         env:
@@ -199,14 +209,11 @@ jobs:
           tagName: v__VERSION__
           releaseName: "v__VERSION__"
           releaseBody: ${{ steps.notes.outputs.body }}
-          # 版本已正式发布过（强制重发）时原地更新产物；否则新建草稿，发完由 publish 转正
           releaseDraft: ${{ needs.version.outputs.release_state != 'published' }}
           prerelease: false
           args: ${{ steps.signing.outputs.args }}
           includeUpdaterJson: ${{ steps.signing.outputs.has_signing }}
 
-      # tauri-action@v0 复用已有 Release（强制重发）时只补产物，不更新标题与说明；
-      # 这里显式改成最新的标题和日志。新版 action 自带该逻辑，升级后可删此步。
       - name: 更新 Release 标题与说明
         shell: pwsh
         env:
@@ -217,27 +224,6 @@ jobs:
           Set-Content -Path release-notes-final.md -Value $env:XP_NOTES -Encoding utf8
           gh release edit $env:TAG --title "v${{ needs.version.outputs.version }}" --notes-file release-notes-final.md
           Remove-Item release-notes-final.md
-
-      # 让应用内"发现新版本"弹窗能显示更新日志：把说明同步进 latest.json
-      # 这一步失败不影响发版，只警告
-      - name: 同步更新日志到 latest.json
-        if: steps.signing.outputs.has_signing == 'true'
-        shell: pwsh
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $tag = "${{ needs.version.outputs.tag }}"
-          try {
-            $body = gh release view $tag --json body -q .body
-            gh release download $tag -p latest.json --clobber
-            $env:XP_NOTES = $body
-            node -e "const fs=require('fs');const j=JSON.parse(fs.readFileSync('latest.json','utf8'));j.notes=process.env.XP_NOTES||j.notes||'';fs.writeFileSync('latest.json',JSON.stringify(j,null,2)+'\n')"
-            gh release upload $tag latest.json --clobber
-            Write-Host "latest.json 已带上更新日志"
-          } catch {
-            Write-Warning "同步更新日志到 latest.json 失败（不影响发版）：$_"
-          }
 
       - name: 打包便携版 zip
         shell: pwsh
@@ -257,59 +243,7 @@ jobs:
           gh release upload "${{ needs.version.outputs.tag }}" `
             "Xpaste_v${{ needs.version.outputs.version }}_portable_win_x64.zip" --clobber
 
-  # ── 3. 收尾：等 macOS 也挂完产物后再把草稿转正 ─────────────────────
-  #
-  # 转正必须放在两个平台都上传完之后，否则 macOS 的 dmg 会挂到已发布的
-  # Release 上。这里用 always() 保证 macOS 失败时 Windows 版照样能发出去。
-  publish:
-    needs: [version, release, release-macos]
-    if: always() && needs.version.outputs.should_release == 'true' && needs.release.result == 'success'
-    runs-on: ubuntu-latest
-    steps:
-      - name: 汇总构建结果
-        id: summary
-        shell: bash
-        run: |
-          macos_state="${{ needs.release-macos.result }}"
-          echo "windows=success" >> "$GITHUB_OUTPUT"
-          echo "macos=$macos_state" >> "$GITHUB_OUTPUT"
-          if [ "$macos_state" = "skipped" ]; then
-            echo "本次未构建 macOS 产物"
-          elif [ "$macos_state" = "failure" ]; then
-            echo "::warning title=macOS 构建失败::Windows 版正常发布，但没有 dmg。请到 Actions 日志查看原因，常见情况是 Apple 签名或公证未配置。"
-          fi
-
-      - name: 正式发布
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          # 注意：草稿 Release 还没有关联 tag，releases/tags/$TAG 查不到，
-          # 只能从列表里按 tag_name 匹配本次版本创建的草稿。
-          id=$(gh api --paginate "repos/${{ github.repository }}/releases" \
-            --jq ".[] | select(.draft == true and .tag_name == \"$TAG\") | .id" | head -1)
-          if [ -z "$id" ]; then
-            # 强制重发已发布的版本时没有草稿，产物已原地更新到正式 Release 上
-            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-              echo "Release $TAG 已是正式状态，本次构建产物已原地更新"
-              exit 0
-            fi
-            echo "::error::找不到 tag 为 $TAG 的草稿 Release"
-            exit 1
-          fi
-          gh api -X PATCH "repos/${{ github.repository }}/releases/$id" -F draft=false > /dev/null
-          echo "已发布：$(gh release view "$TAG" --json url -q .url)"
-
-  # ── 3. 构建 macOS dmg（双架构并行：Intel x64 + Apple Silicon ARM64）──────────────────────
-  #
-  # 与 Windows job 并行：两边都往同一个草稿 Release 上挂产物，
-  # 谁先建草稿都行，后到的直接追加资源（tauri-action 会复用已存在的 Release）。
-  # macOS 没有免安装的便携版概念，这里只出 dmg 与 .app.tar.gz 自动更新包。
-  # 使用 matrix 并行在 macos-15-intel (Intel) 和 macos-15 (ARM64/M系列) 上分别构建。
-  # 注意：不能用 macos-13 —— 该镜像已于 2025 年 12 月退役，请求它的作业会一直排队
-  # 直到 24 小时超时被自动取消，整条流水线因此永远发不出包。GitHub 给 x86_64 的
-  # 官方迁移标签是 macos-15-intel（可用到 2027 年 8 月）。
+  # ── 3. 构建 macOS dmg（双架构并行：Intel x64 + Apple Silicon ARM64）────
   release-macos:
     needs: version
     if: needs.version.outputs.should_release == 'true'
@@ -340,7 +274,6 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      # 使用 matrix 指定的目标架构，避免 runner.arch 判断带来的不确定性
       - name: 安装 Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -355,8 +288,9 @@ jobs:
       - name: 安装前端依赖
         run: pnpm install --frozen-lockfile
 
-      # 更新日志沿用同一份内容：优先 release-notes/<版本>.md，否则按提交记录生成。
-      # 这里不负责发布 Release，只取文本供 tauri-action 复用。
+      - name: 运行 Rust 单元测试
+        run: (cd src-tauri && cargo test)
+
       - name: 准备更新日志
         id: notes
         shell: bash
@@ -380,9 +314,8 @@ jobs:
             echo "__NOTES_EOF__"
           } >> "$GITHUB_OUTPUT"
 
-      # macOS 未配置签名时也要能出包：没有公证凭据则只出 dmg 并警告。
-      # 一旦配置了 APPLE_CERTIFICATE 等Secret，就同时产出自动更新包并做公证。
-      # 只有 ARM64 (M系列) 构建启用自动更新产物，避免 x86_64 与 ARM64 的 latest.json / .app.tar.gz 冲突。
+      # 配置了 Apple 证书时，Intel 与 ARM64 均进行正式开发者签名与公证；
+      # 自动更新产物（.app.tar.gz）仅在 ARM64 启用以避免同名资产冲突。
       - name: 检查 macOS 签名与公证配置
         id: signing
         shell: bash
@@ -396,22 +329,12 @@ jobs:
         run: |
           args=(--bundles dmg)
           updater=false
-          # 只有 ARM64 架构且配置了签名证书时才生成自动更新产物
-          enable_updater=false
-          if [ "${{ matrix.arch_label }}" = "arm64" ] && [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
-            enable_updater=true
+          has_apple=false
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            has_apple=true
           fi
 
-          if [ "$enable_updater" = "true" ]; then
-            # 有开发者证书：正式签名 +公证，同时产出自动更新包
-            echo "Apple签名配置就绪 (ARM64)，将签名、公证并生成 .app.tar.gz 自动更新包"
-            args+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
-            updater=true
-            # 把 Apple 签名/公证变量转写给后面的构建步骤（GITHUB_ENV 对之后所有步骤生效）。
-            # 只在配置了证书时才转写：tauri-bundler 只要看到
-            # APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD 两个变量存在，
-            # 哪怕值是空字符串也会去走 security import 导入证书，
-            # 空证书会直接报 SecKeychainItemImport 错误，ad-hoc 分支就挂了。
+          if [ "$has_apple" = "true" ]; then
             for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
               {
                 echo "$name<<__APPLE_ENV_EOF__"
@@ -419,13 +342,15 @@ jobs:
                 echo "__APPLE_ENV_EOF__"
               } >> "$GITHUB_ENV"
             done
-          else
-            # 没有证书或非 ARM64：用 ad-hoc 签名保证 dmg 能直接打开，代价是用户需手动放行 Gatekeeper
             if [ "${{ matrix.arch_label }}" = "arm64" ]; then
-              echo "::warning::未配置 Apple 开发者签名（APPLE_CERTIFICATE / APPLE_SIGNING_IDENTITY），ARM64 构建使用 ad-hoc 签名。用户首次打开需在 系统设置 - 隐私与安全性 中点仍要打开。"
+              echo "Apple 签名配置就绪 (ARM64)，将签名、公证并生成 .app.tar.gz 自动更新包"
+              args+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+              updater=true
             else
-              echo "x86_64 构建使用 ad-hoc 签名（不生成自动更新产物，避免与 ARM64 的 latest.json 冲突）"
+              echo "Apple 签名配置就绪 (x64)，将对 Intel dmg 正式签名与公证"
             fi
+          else
+            echo "::warning::未配置 Apple 开发者签名（APPLE_CERTIFICATE / APPLE_SIGNING_IDENTITY），${{ matrix.arch_label }} 构建使用 ad-hoc 签名。"
             args+=(--config '{"bundle":{"macOS":{"signingIdentity":"-"}}}')
           fi
           echo "args=${args[*]}" >> "$GITHUB_OUTPUT"
@@ -437,15 +362,73 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Apple 签名/公证变量不能在这里无条件引用 secrets：未配置 Secret 时
-          # 那样会设成空字符串变量，tauri-bundler 看到变量存在就会走证书导入然后报错。
-          # 配置齐全时由上面「检查 macOS 签名与公证配置」一步按条件写入 GITHUB_ENV 传入。
         with:
           tagName: ${{ needs.version.outputs.tag }}
           releaseName: "v${{ needs.version.outputs.version }}"
           releaseBody: ${{ steps.notes.outputs.body }}
-          # 版本已正式发布过（强制重发）时原地追加产物；否则挂到草稿上，由 publish 转正
           releaseDraft: ${{ needs.version.outputs.release_state != 'published' }}
           prerelease: false
           args: ${{ steps.signing.outputs.args }}
           includeUpdaterJson: ${{ steps.signing.outputs.updater == 'true' }}
+
+  # ── 4. 收尾：等所有平台上传完毕后同步 latest.json 更新日志并转正 ────
+  #
+  # 将 latest.json 的 notes 同步放在 publish 阶段执行，彻底消除
+  # Windows 与 macOS 并行上传时互相覆盖 latest.json 的竞态。
+  publish:
+    needs: [version, release, release-macos]
+    if: always() && needs.version.outputs.should_release == 'true' && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 汇总构建结果
+        id: summary
+        shell: bash
+        run: |
+          macos_state="${{ needs.release-macos.result }}"
+          echo "windows=success" >> "$GITHUB_OUTPUT"
+          echo "macos=$macos_state" >> "$GITHUB_OUTPUT"
+          if [ "$macos_state" = "skipped" ]; then
+            echo "本次未构建 macOS 产物"
+          elif [ "$macos_state" = "failure" ]; then
+            echo "::warning title=macOS 构建失败::Windows 版正常发布，但没有 dmg。请到 Actions 日志查看原因。"
+          fi
+
+      - name: 正式发布
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          id=$(gh api --paginate "repos/${{ github.repository }}/releases" \
+            --jq ".[] | select(.draft == true and .tag_name == \"$TAG\") | .id" | head -1)
+          if [ -z "$id" ]; then
+            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              echo "Release $TAG 已是正式状态，本次构建产物已原地更新"
+              exit 0
+            fi
+            echo "::error::找不到 tag 为 $TAG 的草稿 Release"
+            exit 1
+          fi
+          gh api -X PATCH "repos/${{ github.repository }}/releases/$id" -F draft=false > /dev/null
+          echo "已发布：$(gh release view "$TAG" --repo "${{ github.repository }}" --json url -q .url)"
+
+      - name: 同步更新日志到 latest.json（无并发竞争）
+        shell: bash
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          if gh release download "$TAG" -p latest.json --repo "${{ github.repository }}" --clobber 2>/dev/null; then
+            body=$(gh release view "$TAG" --repo "${{ github.repository }}" --json body -q .body)
+            XP_NOTES="$body" node -e "
+              const fs = require('fs');
+              const j = JSON.parse(fs.readFileSync('latest.json', 'utf8'));
+              j.notes = process.env.XP_NOTES || j.notes || '';
+              fs.writeFileSync('latest.json', JSON.stringify(j, null, 2) + '\n');
+            "
+            gh release upload "$TAG" latest.json --repo "${{ github.repository }}" --clobber
+            echo "latest.json 已统一写入更新日志"
+          else
+            echo "本次 Release 不包含 latest.json，跳过更新日志同步"
+          fi

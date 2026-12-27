@@ -6,7 +6,6 @@ import type { ClipboardItem, DateRangeType, DateRange, ItemSource } from "@/type
 import {
   fetchHistoryPage,
   fetchFavorites,
-  getClipboardImage,
   getItemText,
   hidePopup,
   pasteHistoryItem,
@@ -23,7 +22,17 @@ import {
   requestAccessibilityPermission,
   openAccessibilitySettings
 } from "@/services/api";
-import { closeImageViewer, imageViewerVisible, openImageViewer } from "@/services/imageViewer";
+import { closeImageViewer, imageViewerVisible } from "@/services/imageViewer";
+import { modKey, pasteKeyLabel } from "@/services/platform";
+import {
+  formatClock,
+  getSingleDateRange,
+  itemTypeLabel,
+  previewClipboardImage,
+  safeCssColor,
+  shortPreview
+} from "@/utils/clipboardFormat";
+import HighlightedText from "@/components/HighlightedText.vue";
 import LazyClipboardImage from "@/components/LazyClipboardImage.vue";
 import ImageViewer from "@/components/ImageViewer.vue";
 import AmbientLayer from "@/components/AmbientLayer.vue";
@@ -37,34 +46,17 @@ const selectedType = ref("all");
 const favoritesOnly = ref(false);
 const activeIndex = ref(-1);
 const pasting = ref(false);
+const editorOpen = ref(false);
 let loadRequestId = 0;
+let blurToken = 0;
+let lastPointerX = -1;
+let lastPointerY = -1;
 
-/**
- * 编辑不再占用这个窗口：点铅笔 / ⌘E 会在右侧另开一个 editor 窗口，
- * 面板本身尺寸与位置都不变——上一版把同一个窗口拉宽再重定位，用户能看到
- * 两三次位移，这一版从根上没有了。
- */
 /** 面板是否正在把素材往编辑器里送（避免连点重复取全文） */
 const sendingHint = ref(false);
 
 /** 后端列表把 text 截到 4096 字符，到达这个长度就得回源取全文 */
 const TEXT_TRUNCATE_LIMIT = 4096;
-
-const categoryLabel: Record<ClipboardItem["category"], string> = {
-  link: "链接",
-  image: "图片",
-  text: "文本",
-  file: "文件",
-  folder: "文件夹"
-};
-
-const formatLabel: Record<ClipboardItem["format"], string> = {
-  text: "文本",
-  image: "图片",
-  html: "HTML",
-  file: "文件",
-  color: "颜色"
-};
 
 /**
  * 是否处于「全局搜索」：有关键词时忽略时间范围，跨全部历史检索。
@@ -135,9 +127,10 @@ const filterSummary = computed(() => {
     // 有关键词时就是全局检索，时间范围不参与，摘要不要再显示"今天"误导用户
     parts.push("全部时间");
   } else {
+    const targetDate = customDate.value instanceof Date ? customDate.value : new Date();
     parts.push(
       activeDate.value === "custom"
-        ? `${customDate.value.getMonth() + 1}月${customDate.value.getDate()}日`
+        ? `${targetDate.getMonth() + 1}月${targetDate.getDate()}日`
         : (dateOptions.find((option) => option.value === activeDate.value)?.label ?? "今天")
     );
   }
@@ -167,50 +160,9 @@ function selectDate(value: DateRangeType) {
   loadHistory();
 }
 
-// 图片预览统一走全局组件 ImageViewer，这里只负责按需读取原图并打开
-/** 打开全局全屏预览：与主界面、历史管理共用同一个组件 */
+/** 打开全局全屏预览：按需读取完整原图（thumbnail = false） */
 async function openImagePreview(item: ClipboardItem) {
-  try {
-    const data = await getClipboardImage(item.id, true, currentSource());
-    if (!data) {
-      ElMessage.warning("图片已失效或读取失败");
-      return;
-    }
-    openImageViewer(`data:image/png;base64,${data}`, `剪贴板图片_${formatTime(item.createdAt).replace(":", "")}`);
-  } catch {
-    ElMessage.error("加载图片失败");
-  }
-}
-
-function getDateRange(type: DateRangeType): DateRange {
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  
-  switch(type) {
-    case "today":
-      return {
-        startTs: today.getTime(),
-        endTs: today.getTime() + 86400000 - 1
-      };
-    case "yesterday":
-      const yesterday = new Date(today.getTime() - 86400000);
-      return {
-        startTs: yesterday.getTime(),
-        endTs: yesterday.getTime() + 86400000 - 1
-      };
-    case "beforeYesterday":
-      const beforeYesterday = new Date(today.getTime() - 172800000);
-      return {
-        startTs: beforeYesterday.getTime(),
-        endTs: beforeYesterday.getTime() + 86400000 - 1
-      };
-    case "custom":
-      const custom = new Date(customDate.value.getFullYear(), customDate.value.getMonth(), customDate.value.getDate());
-      return {
-        startTs: custom.getTime(),
-        endTs: custom.getTime() + 86400000 - 1
-      };
-  }
+  await previewClipboardImage(item, currentSource(), "剪贴板图片");
 }
 
 /** 当前列表的数据来源：收藏模式下条目 id 指向 favorites 表快照。 */
@@ -236,7 +188,7 @@ async function loadHistory() {
     }
     // 有关键词时走全局搜索：不带 startTs/endTs，由后端跨全部历史按时间倒序返回。
     // 没有关键词时才按当前选中的时间段收窄范围。
-    const range = isGlobalSearch.value ? null : getDateRange(activeDate.value);
+    const range = isGlobalSearch.value ? null : getSingleDateRange(activeDate.value, customDate.value);
     const result = await fetchHistoryPage({
       startTs: range?.startTs,
       endTs: range?.endTs,
@@ -309,7 +261,7 @@ async function handleItemClick(item: ClipboardItem) {
 async function guideToAccessibility() {
   try {
     await ElMessageBox.confirm(
-      "内容已经复制到剪贴板，手动按 ⌘V 即可粘贴。要让「选中即粘贴」生效，需要授予「辅助功能」权限。",
+      `内容已经复制到剪贴板，手动按 ${pasteKeyLabel} 即可粘贴。要让「选中即粘贴」生效，需要授予「辅助功能」权限。`,
       "需要辅助功能权限",
       { confirmButtonText: "去授权", cancelButtonText: "仅复制", type: "warning" }
     );
@@ -336,82 +288,22 @@ async function handleToggleFavorite(item: ClipboardItem) {
   }
 }
 
-function formatTime(ts: number) {
-  const date = new Date(ts);
-  return `${date.getHours().toString().padStart(2, "0")}:${date
-    .getMinutes()
-    .toString()
-    .padStart(2, "0")}`;
-}
-
-function escapeHtml(input: string) {
-  return input
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/\"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function highlightText(text: string, keyword: string) {
-  const safe = escapeHtml(text);
-  if (!keyword.trim()) return safe;
-  const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return safe.replace(new RegExp(escaped, "gi"), (match) => `<mark>${match}</mark>`);
-}
-
-function shortPreview(item: ClipboardItem) {
-  if (item.format === "image") {
-    return "[图片]";
-  }
-  if (item.format === "file") {
-    return filePreview(item);
-  }
-  if (item.format === "color") {
-    return item.color ?? item.text ?? "[颜色]";
-  }
-  return item.text ?? item.html ?? "";
-}
-
-/**
- * 文件/文件夹记录的内容预览：始终展示完整路径；
- * 多选时展示首个路径并标注数量（粘贴时会写入全部路径）。
- */
-function filePreview(item: ClipboardItem) {
-  const paths = (item.text ?? item.filePath ?? "")
-    .split(/\r?\n/)
-    .map((path) => path.trim())
-    .filter(Boolean);
-  if (paths.length === 0) {
-    return "[文件]";
-  }
-  if (paths.length === 1) {
-    return paths[0];
-  }
-  return `${paths[0]} 等 ${paths.length} 个路径`;
-}
-
-/** 类型文案：文件夹单独展示，其余沿用「分类 / 格式」 */
-function itemTypeLabel(item: ClipboardItem) {
-  if (item.category === "folder") {
-    return "文件夹";
-  }
-  return `${categoryLabel[item.category]} / ${formatLabel[item.format]}`;
-}
-
 async function handleWindowBlur() {
-  closeImageViewer();
-  // 失焦有两种可能，处理完全不同：
-  //  - 焦点去了自己的编辑器窗口：同一个编辑会话，面板必须留着
-  //  - 用户切到了别的应用：整套收起，别让两个浮层挡住别人的界面
-  // 编辑器窗口 show 与 blur 之间有极短的时序差，所以连续确认两次再决定，
-  // 避免刚点开编辑器就被自己关掉。
+  const token = ++blurToken;
+  // 失焦先等待确认焦点确实离开了本应用（而不是切到编辑器或系统下载对话框），
+  // 确认真正切走后再关闭图片预览并收起整套浮层。
   await new Promise((resolve) => window.setTimeout(resolve, 80));
+  if (token !== blurToken) return;
   if (await isOwnWindowFrontmost()) return;
   await new Promise((resolve) => window.setTimeout(resolve, 120));
+  if (token !== blurToken) return;
   if (await isOwnWindowFrontmost()) return;
+  // 图片预览打开时若正在使用系统文件保存框，避免瞬间关闭
+  if (document.querySelector(".el-overlay-message-box")) return;
+  closeImageViewer();
   if (await isEditorVisible()) {
     await closeEditor().catch(() => undefined);
+    editorOpen.value = false;
   }
   hidePopup().catch(() => undefined);
 }
@@ -497,6 +389,7 @@ async function handlePopupShown() {
   } catch {
     // 收不掉也不影响列表使用
   }
+  editorOpen.value = false;
 
   keyword.value = "";
   favoritesOnly.value = false;
@@ -594,13 +487,11 @@ async function sendToEditor(item: ClipboardItem) {
 async function openEditorPanel() {
   try {
     await openEditor();
+    editorOpen.value = true;
   } catch (error) {
     ElMessage.error(typeof error === "string" ? error : "打开编辑器失败");
     return;
   }
-  // 打开时把列表里高亮的那一条一并带过去：用户按下 ⌘E / 点铅笔，
-  // 想改的通常就是当前选中的内容，再让他回头点一次是多余的一步。
-  // 编辑器那边只在草稿为空时采用，不会覆盖正在写的东西。
   const item = items.value[activeIndex.value];
   if (!item || !isEditableItem(item)) return;
   try {
@@ -610,22 +501,47 @@ async function openEditorPanel() {
   }
 }
 
-/** ⌘E / 铅笔：编辑器开着就关掉，否则在右侧打开 */
+/** ⌘E / Ctrl+E / 铅笔：编辑器开着就关掉，否则在右侧打开 */
 async function toggleEditor() {
   if (await isEditorVisible()) {
     await closeEditor();
+    editorOpen.value = false;
     focusSearchInput();
     return;
   }
   await openEditorPanel();
 }
 
+function handleItemPointerMove(index: number, event: MouseEvent) {
+  // 只有鼠标真的移动超过 2px 才更新选中项，避免方向键滚动时静止鼠标反抢焦点
+  if (
+    lastPointerX >= 0 &&
+    Math.hypot(event.clientX - lastPointerX, event.clientY - lastPointerY) < 2
+  ) {
+    return;
+  }
+  lastPointerX = event.clientX;
+  lastPointerY = event.clientY;
+  activeIndex.value = index;
+}
+
+function isInteractiveControl(target: unknown): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  return Boolean(
+    el.closest("button, select, [role='option'], [role='listbox'], .el-select-dropdown")
+  );
+}
+
 function handleKeydown(event: KeyboardEvent) {
+  // 确认弹窗打开时，键盘完全交给弹窗处理
+  if (document.querySelector(".el-overlay-message-box")) return;
+
   const key = event.key;
   const isComposing = (event as KeyboardEvent & { isComposing?: boolean }).isComposing;
   const withMeta = event.metaKey || event.ctrlKey;
 
-  // ⌘E：开/关右侧编辑器。面板自身尺寸、位置都不动
+  // ⌘E / Ctrl+E：开/关右侧编辑器
   if (withMeta && key.toLowerCase() === "e") {
     event.preventDefault();
     toggleEditor().catch(() => undefined);
@@ -634,7 +550,6 @@ function handleKeydown(event: KeyboardEvent) {
 
   if (key === "Escape") {
     event.preventDefault();
-    // 优先级：图片预览 → 筛选面板 → 展开的历史搜索 → 隐藏快捷窗口。
     if (imageViewerVisible.value) {
       closeImageViewer();
       return;
@@ -651,14 +566,18 @@ function handleKeydown(event: KeyboardEvent) {
     return;
   }
 
-  // 图片放大预览时，方向键/回车交给预览层处理。
   if (imageViewerVisible.value) return;
-
   if (isComposing) return;
 
-  // 兜底：系统焦点还没落到搜索框时，敲下的第一个字符就把焦点交给搜索框，
-  // 避免"需要先用鼠标点一下才能搜索"。
-  if (!isTypingTarget(event.target) && key.length === 1 && key !== " ") {
+  // 仅无修饰键的普通字符键才自动聚焦搜索框，避免拦截 Ctrl/Cmd/Alt 组合键
+  if (
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !isTypingTarget(event.target) &&
+    key.length === 1 &&
+    key !== " "
+  ) {
     focusSearchInput();
   }
 
@@ -675,6 +594,7 @@ function handleKeydown(event: KeyboardEvent) {
   }
 
   if (key === "Enter") {
+    if (isInteractiveControl(event.target)) return;
     event.preventDefault();
     confirmSelection().catch(() => undefined);
   }
@@ -708,14 +628,13 @@ onMounted(async () => {
   window.addEventListener("blur", handleWindowBlur);
   window.addEventListener("keydown", handleKeydown);
   
-  // 监听窗口显示事件，滚动到顶部
+  // 监听窗口获焦：同步编辑器开关状态（不再强制滚回顶部，保留与编辑器配合时的浏览位置）
   try {
     const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
     const unlistenShow = await getCurrentWebviewWindow().listen("tauri://focus", () => {
-      console.log("PopupWindow: window focused, scrolling to top");
-      if (popupBodyRef.value) {
-        popupBodyRef.value.scrollTop = 0;
-      }
+      void isEditorVisible().then((visible) => {
+        editorOpen.value = visible;
+      });
     });
     unlistenFocusHandle.value = unlistenShow;
   } catch (err) {
@@ -724,15 +643,13 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
-  if (unlistenHandle.value) {
-    unlistenHandle.value();
+  if (debounceHandle.value != null) {
+    window.clearTimeout(debounceHandle.value);
+    debounceHandle.value = null;
   }
-  if (unlistenFocusHandle.value) {
-    unlistenFocusHandle.value();
-  }
-  if (unlistenShownHandle.value) {
-    unlistenShownHandle.value();
-  }
+  unlistenHandle.value?.();
+  unlistenFocusHandle.value?.();
+  unlistenShownHandle.value?.();
   window.removeEventListener("blur", handleWindowBlur);
   window.removeEventListener("keydown", handleKeydown);
 });
@@ -786,7 +703,8 @@ watch(customDate, () => {
       <button
         type="button"
         class="edit-toggle"
-        title="打开编辑器（⌘E）"
+        :class="{ 'is-active': editorOpen }"
+        :title="editorOpen ? `关闭编辑器（${modKey}E）` : `打开编辑器（${modKey}E）`"
         @click="toggleEditor"
       >
         <el-icon :size="14"><EditPen /></el-icon>
@@ -845,6 +763,7 @@ watch(customDate, () => {
         <el-date-picker
           v-model="customDate"
           type="date"
+          :clearable="false"
           placeholder="选择日期"
           size="small"
           class="filter-control"
@@ -883,14 +802,14 @@ watch(customDate, () => {
       </div>
     </div>
 
-    <div class="popup-body" ref="popupBodyRef">
+    <div class="popup-body" ref="popupBodyRef" v-loading="loading && items.length === 0">
       <div
         v-for="(item, index) in items"
-        :key="item.id"
+        :key="`${favoritesOnly ? 'fav' : 'hist'}-${item.id}`"
         class="history-item"
         :class="{ 'is-active': index === activeIndex }"
         @click="handleItemClick(item)"
-        @mouseenter="activeIndex = index"
+        @mousemove="handleItemPointerMove(index, $event)"
       >
         <div class="history-meta">
           <span>{{ itemTypeLabel(item) }}</span>
@@ -907,20 +826,19 @@ watch(customDate, () => {
                 <Star v-else />
               </el-icon>
             </button>
-            <!-- 收藏快照不参与复制计数，徽标只在全部模式下展示 -->
-            <span v-if="!favoritesOnly" class="copy-count">× {{ item.copyCount }}</span>
+            <!-- 仅复制次数 > 1 时显示计数，减少单次条目视觉噪音 -->
+            <span v-if="!favoritesOnly && item.copyCount > 1" class="copy-count">× {{ item.copyCount }}</span>
             <span
               v-if="item.sourceDevice"
               class="source-device"
               :title="`这一条来自 ${item.sourceDevice}`"
             >{{ item.sourceDevice }}</span>
-            <span>{{ formatTime(item.createdAt) }}</span>
-            <!-- 预览入口独立成文字按钮，图片本体不再拦截点击，保证整条 item 点击即粘贴 -->
+            <span>{{ formatClock(item.createdAt) }}</span>
             <button
               v-if="item.format === 'image'"
               type="button"
               class="preview-text-btn"
-              title="放大预览图片"
+              title="放大预览原图"
               @click.stop="openImagePreview(item)"
             >
               预览
@@ -930,18 +848,24 @@ watch(customDate, () => {
         <div v-if="item.format === 'image'" class="history-image-preview">
           <LazyClipboardImage :item-id="item.id" :source="currentSource()" class="thumbnail" alt="预览" />
         </div>
-        <div
-          v-else
-          class="history-preview"
-          v-html="highlightText(shortPreview(item), keyword)"
-        />
+        <div v-else-if="item.format === 'color'" class="history-preview popup-color-row">
+          <span
+            v-if="safeCssColor(item.color || item.text)"
+            class="popup-color-swatch"
+            :style="{ backgroundColor: safeCssColor(item.color || item.text) ?? undefined }"
+          />
+          <HighlightedText :text="shortPreview(item)" :keyword="keyword" />
+        </div>
+        <div v-else class="history-preview">
+          <HighlightedText :text="shortPreview(item)" :keyword="keyword" />
+        </div>
       </div>
       <el-empty v-if="!loading && items.length === 0" description="暂无记录" />
     </div>
 
     <div class="popup-footer">
       <span class="footer-summary" :title="filterSummary">{{ filterSummary }}</span>
-      <span class="footer-hint">↑↓ 选择 · Enter 粘贴 · ⌘E 编辑 · Esc 关闭</span>
+      <span class="footer-hint">↑↓ · Enter {{ editorOpen ? "插入" : "粘贴" }} · {{ modKey }}E 编辑</span>
     </div>
 
     <!-- 全局图片预览器：与主界面、历史管理共用 -->
@@ -1005,6 +929,12 @@ watch(customDate, () => {
   border-color: var(--border-strong-hover);
 }
 
+.edit-toggle.is-active {
+  color: var(--accent);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
 /* 编辑态标题：占住原来搜索框的位置，保持工具条高度一致 */
 /* 自绘标题栏的关闭按钮 */
 .popup-close {
@@ -1040,11 +970,12 @@ watch(customDate, () => {
   min-height: 28px;
 }
 
-/* 收藏筛选开关：与筛选按钮同款观感，点亮表示当前只看收藏 */
+/* 收藏筛选开关：与编辑按钮同宽 28×28 */
 .fav-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 28px;
   height: 28px;
   padding: 0;
   border: 1px solid var(--stroke-strong);
@@ -1053,6 +984,20 @@ watch(customDate, () => {
   color: var(--text);
   line-height: 1;
   cursor: pointer;
+}
+
+.popup-color-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.popup-color-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--stroke-strong);
+  flex-shrink: 0;
 }
 
 .fav-toggle:hover {

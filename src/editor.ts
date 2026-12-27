@@ -6,6 +6,9 @@ import EditorWindow from "./components/EditorWindow.vue";
 import "./styles/theme.css";
 import "./styles/app.css";
 import { initTheme } from "./services/theme";
+import { isMacOS, isWindows } from "./services/platform";
+
+document.documentElement.dataset.os = isMacOS ? "mac" : isWindows ? "win" : "other";
 
 const app = createApp(EditorWindow);
 app.use(ElementPlus);

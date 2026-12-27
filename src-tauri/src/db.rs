@@ -5,6 +5,7 @@ use sqlx::{
     SqlitePool,
 };
 
+use crate::history_repository::escape_like_pattern;
 use crate::models::{
     content_fingerprint, encode_png_data, ClipboardItemRow, ClipboardItemSummaryRow,
     FavoriteSummaryRow, NewClipboardItem, SyncExportItem, SyncExportRow, SyncImportItem,
@@ -131,8 +132,66 @@ pub async fn init_db(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
 
     // 必须等两张表都建好再补列：全新库上对不存在的表 ALTER 会直接报错
     migrate_source_device(&pool).await?;
+    // 旧版 64-bit FNV-1a（16 字符）无缝升级为 256-bit SHA-256（64 字符）
+    migrate_hashes_to_sha256(&pool).await?;
 
     Ok(pool)
+}
+
+/// 把历史 16 字符 FNV-1a 指纹升级为 64 字符 SHA-256，消除 64-bit 碰撞风险并保持收藏关联。
+async fn migrate_hashes_to_sha256(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    for table in ["clipboard_items", "favorites"] {
+        loop {
+            let rows = sqlx::query_as::<_, ClipboardMigrationRow>(&format!(
+                "SELECT id, format, category, text, html, file_path, color, image,
+                        image_width, image_height, created_at
+                 FROM {table}
+                 WHERE content_hash IS NULL OR length(content_hash) < 64
+                 LIMIT 20"
+            ))
+            .fetch_all(pool)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                let id = row.id;
+                let item = NewClipboardItem {
+                    format: row.format,
+                    category: row.category,
+                    text: row.text,
+                    html: row.html,
+                    file_path: row.file_path,
+                    color: row.color,
+                    image: row.image,
+                    image_width: row.image_width,
+                    image_height: row.image_height,
+                    created_at: row.created_at,
+                };
+                let new_hash = content_fingerprint(&item);
+                let conflict: Option<i64> = sqlx::query_scalar(&format!(
+                    "SELECT id FROM {table} WHERE content_hash = ? AND id <> ? LIMIT 1"
+                ))
+                .bind(&new_hash)
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+                if conflict.is_some() {
+                    sqlx::query(&format!("DELETE FROM {table} WHERE id = ?"))
+                        .bind(id)
+                        .execute(pool)
+                        .await?;
+                } else {
+                    sqlx::query(&format!("UPDATE {table} SET content_hash = ? WHERE id = ?"))
+                        .bind(&new_hash)
+                        .bind(id)
+                        .execute(pool)
+                        .await?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 给老库补上「来源设备」列。
@@ -256,11 +315,12 @@ pub async fn insert_or_increment_item(
     let copy_count = sqlx::query_scalar::<_, i64>(
         "INSERT INTO clipboard_items (
         format, category, text, html, file_path, color, image, image_width, image_height,
-        created_at, copy_count, content_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        created_at, copy_count, content_hash, source_device
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL)
       ON CONFLICT(content_hash) DO UPDATE SET
         created_at = excluded.created_at,
-        copy_count = clipboard_items.copy_count + 1
+        copy_count = clipboard_items.copy_count + 1,
+        source_device = NULL
       RETURNING copy_count",
     )
     .bind(item.format)
@@ -306,7 +366,7 @@ pub async fn search_items(
     query: &str,
     limit: i64,
 ) -> Result<Vec<ClipboardItemSummaryRow>, sqlx::Error> {
-    let pattern = format!("%{}%", query);
+    let pattern = escape_like_pattern(query);
     let rows = sqlx::query_as::<_, ClipboardItemSummaryRow>(
         "SELECT id, format, category, substr(text, 1, 4096) AS text,
             substr(html, 1, 4096) AS html, file_path, color, image_width, image_height, created_at,
@@ -314,8 +374,9 @@ pub async fn search_items(
             EXISTS(SELECT 1 FROM favorites f WHERE f.content_hash = clipboard_items.content_hash)
               AS favorited
      FROM clipboard_items
-     WHERE text LIKE ? OR html LIKE ? OR file_path LIKE ? OR color LIKE ?
-     ORDER BY created_at DESC
+     WHERE text LIKE ? ESCAPE '\\' OR html LIKE ? ESCAPE '\\'
+        OR file_path LIKE ? ESCAPE '\\' OR color LIKE ? ESCAPE '\\'
+     ORDER BY created_at DESC, id DESC
      LIMIT ?",
     )
     .bind(&pattern)
@@ -375,7 +436,7 @@ pub async fn search_items_by_date_range(
     end_ts: i64,
     limit: i64,
 ) -> Result<Vec<ClipboardItemSummaryRow>, sqlx::Error> {
-    let pattern = format!("%{}%", query);
+    let pattern = escape_like_pattern(query);
     let rows = sqlx::query_as::<_, ClipboardItemSummaryRow>(
         "SELECT id, format, category, substr(text, 1, 4096) AS text,
             substr(html, 1, 4096) AS html, file_path, color, image_width, image_height, created_at,
@@ -383,9 +444,10 @@ pub async fn search_items_by_date_range(
             EXISTS(SELECT 1 FROM favorites f WHERE f.content_hash = clipboard_items.content_hash)
               AS favorited
      FROM clipboard_items
-     WHERE (text LIKE ? OR html LIKE ? OR file_path LIKE ? OR color LIKE ?)
+     WHERE (text LIKE ? ESCAPE '\\' OR html LIKE ? ESCAPE '\\'
+            OR file_path LIKE ? ESCAPE '\\' OR color LIKE ? ESCAPE '\\')
        AND created_at >= ? AND created_at <= ?
-     ORDER BY created_at DESC
+     ORDER BY created_at DESC, id DESC
      LIMIT ?",
     )
     .bind(&pattern)
@@ -431,10 +493,16 @@ pub async fn delete_items(pool: &SqlitePool, ids: &[i64]) -> Result<u64, sqlx::E
 }
 
 pub async fn delete_items_by_format(pool: &SqlitePool, format: &str) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM clipboard_items WHERE format = ?")
-        .bind(format)
-        .execute(pool)
-        .await?;
+    let result = if format == "link" {
+        sqlx::query("DELETE FROM clipboard_items WHERE category = 'link'")
+            .execute(pool)
+            .await?
+    } else {
+        sqlx::query("DELETE FROM clipboard_items WHERE format = ?")
+            .bind(format)
+            .execute(pool)
+            .await?
+    };
     Ok(result.rows_affected())
 }
 
@@ -481,45 +549,54 @@ pub async fn count_items_by_category(pool: &SqlitePool) -> Result<Vec<(String, i
     Ok(rows)
 }
 
-/// 收藏内容快照：整行拷入 favorites，已存在相同指纹时静默跳过（幂等）。
-pub async fn insert_favorite(
+/// 单事务原子切换收藏状态，保留原记录的 `copy_count` 与 `source_device`，避免并发双击竞态。
+pub async fn toggle_favorite_tx(
     pool: &SqlitePool,
-    row: &ClipboardItemRow,
-    content_hash: &str,
-    created_at: i64,
+    id: i64,
     favorited_at: i64,
-) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
-        "INSERT OR IGNORE INTO favorites (
-        content_hash, format, category, text, html, file_path, color, image,
-        image_width, image_height, copy_count, created_at, favorited_at, source_device
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?,
-        (SELECT source_device FROM clipboard_items WHERE content_hash = ? LIMIT 1))",
+) -> Result<Option<bool>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let content_hash: Option<String> = sqlx::query_scalar(
+        "SELECT content_hash FROM clipboard_items WHERE id = ?",
     )
-    .bind(content_hash)
-    .bind(&row.format)
-    .bind(&row.category)
-    .bind(&row.text)
-    .bind(&row.html)
-    .bind(&row.file_path)
-    .bind(&row.color)
-    .bind(&row.image)
-    .bind(row.image_width)
-    .bind(row.image_height)
-    .bind(created_at)
-    .bind(favorited_at)
-    .bind(content_hash)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected() > 0)
-}
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
 
-pub async fn delete_favorite_by_hash(pool: &SqlitePool, content_hash: &str) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM favorites WHERE content_hash = ?")
-        .bind(content_hash)
-        .execute(pool)
-        .await?;
-    Ok(result.rows_affected() > 0)
+    let Some(content_hash) = content_hash else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+
+    let removed = sqlx::query("DELETE FROM favorites WHERE content_hash = ?")
+        .bind(&content_hash)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    if removed > 0 {
+        tx.commit().await?;
+        return Ok(Some(false));
+    }
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO favorites (
+           content_hash, format, category, text, html, file_path, color, image,
+           image_width, image_height, copy_count, created_at, favorited_at, source_device
+         )
+         SELECT content_hash, format, category, text, html, file_path, color, image,
+                image_width, image_height, copy_count, created_at, ?, source_device
+         FROM clipboard_items
+         WHERE id = ?",
+    )
+    .bind(favorited_at)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Some(true))
 }
 
 pub async fn delete_favorite(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
@@ -528,20 +605,6 @@ pub async fn delete_favorite(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Err
         .execute(pool)
         .await?;
     Ok(())
-}
-
-/// 按历史记录 id 读取内容指纹与原始复制时间，用于收藏快照。
-pub async fn get_item_favorite_source(
-    pool: &SqlitePool,
-    id: i64,
-) -> Result<Option<(String, i64)>, sqlx::Error> {
-    let row = sqlx::query_as::<_, (Option<String>, i64)>(
-        "SELECT content_hash, created_at FROM clipboard_items WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.and_then(|(hash, created_at)| hash.map(|hash| (hash, created_at))))
 }
 
 /// 读取收藏快照的完整行，形状与历史行一致，写回剪贴板/图片编码可直接复用。
@@ -566,20 +629,36 @@ pub async fn list_favorites(
     format: Option<&str>,
     limit: i64,
 ) -> Result<Vec<FavoriteSummaryRow>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, FavoriteSummaryRow>(
-        "SELECT id, format, category, substr(text, 1, 4096) AS text,
-            substr(html, 1, 4096) AS html, file_path, color, image_width, image_height,
-            copy_count, favorited_at, source_device
-     FROM favorites
-     WHERE (? IS NULL OR format = ?)
-     ORDER BY favorited_at DESC
-     LIMIT ?",
-    )
-    .bind(format)
-    .bind(format)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+    let is_link = format == Some("link");
+    let rows = if is_link {
+        sqlx::query_as::<_, FavoriteSummaryRow>(
+            "SELECT id, format, category, substr(text, 1, 4096) AS text,
+                substr(html, 1, 4096) AS html, file_path, color, image_width, image_height,
+                copy_count, favorited_at, source_device
+         FROM favorites
+         WHERE category = 'link'
+         ORDER BY favorited_at DESC, id DESC
+         LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, FavoriteSummaryRow>(
+            "SELECT id, format, category, substr(text, 1, 4096) AS text,
+                substr(html, 1, 4096) AS html, file_path, color, image_width, image_height,
+                copy_count, favorited_at, source_device
+         FROM favorites
+         WHERE (? IS NULL OR format = ?)
+         ORDER BY favorited_at DESC, id DESC
+         LIMIT ?",
+        )
+        .bind(format)
+        .bind(format)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    };
 
     Ok(rows)
 }
@@ -590,51 +669,75 @@ pub async fn search_favorites(
     format: Option<&str>,
     limit: i64,
 ) -> Result<Vec<FavoriteSummaryRow>, sqlx::Error> {
-    let pattern = format!("%{query}%");
-    let rows = sqlx::query_as::<_, FavoriteSummaryRow>(
-        "SELECT id, format, category, substr(text, 1, 4096) AS text,
-            substr(html, 1, 4096) AS html, file_path, color, image_width, image_height,
-            copy_count, favorited_at, source_device
-     FROM favorites
-     WHERE (? IS NULL OR format = ?)
-       AND (text LIKE ? OR html LIKE ? OR file_path LIKE ? OR color LIKE ?)
-     ORDER BY favorited_at DESC
-     LIMIT ?",
-    )
-    .bind(format)
-    .bind(format)
-    .bind(&pattern)
-    .bind(&pattern)
-    .bind(&pattern)
-    .bind(&pattern)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+    let pattern = escape_like_pattern(query);
+    let is_link = format == Some("link");
+    let rows = if is_link {
+        sqlx::query_as::<_, FavoriteSummaryRow>(
+            "SELECT id, format, category, substr(text, 1, 4096) AS text,
+                substr(html, 1, 4096) AS html, file_path, color, image_width, image_height,
+                copy_count, favorited_at, source_device
+         FROM favorites
+         WHERE category = 'link'
+           AND (text LIKE ? ESCAPE '\\' OR html LIKE ? ESCAPE '\\'
+                OR file_path LIKE ? ESCAPE '\\' OR color LIKE ? ESCAPE '\\')
+         ORDER BY favorited_at DESC, id DESC
+         LIMIT ?",
+        )
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, FavoriteSummaryRow>(
+            "SELECT id, format, category, substr(text, 1, 4096) AS text,
+                substr(html, 1, 4096) AS html, file_path, color, image_width, image_height,
+                copy_count, favorited_at, source_device
+         FROM favorites
+         WHERE (? IS NULL OR format = ?)
+           AND (text LIKE ? ESCAPE '\\' OR html LIKE ? ESCAPE '\\'
+                OR file_path LIKE ? ESCAPE '\\' OR color LIKE ? ESCAPE '\\')
+         ORDER BY favorited_at DESC, id DESC
+         LIMIT ?",
+        )
+        .bind(format)
+        .bind(format)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    };
 
     Ok(rows)
 }
 
-/// 导出 `since_ts` 之后新增的记录，按时间正序——同步要保证对端按发生顺序落库。
-///
-/// 这里不做 `substr(...)` 截断：列表接口为了省流量会截到 4096 字符，
-/// 但同步必须搬运完整内容，否则对端拿到的是半截文本。
+/// 导出本机产生的新增记录（严格过滤 `source_device IS NULL` 杜绝跨设备回环重复，
+/// 并使用 `(created_at, id)` 复合游标避免同毫秒跨批漏条）。
 pub async fn sync_export_items(
     pool: &SqlitePool,
     since_ts: i64,
+    since_id: i64,
     limit: i64,
     include_images: bool,
 ) -> Result<Vec<SyncExportItem>, sqlx::Error> {
-    // 不开图片同步时连 BLOB 都不读，避免一次导出把几十 MB 图片搬进内存
     let rows = if include_images {
         sqlx::query_as::<_, SyncExportRow>(
             "SELECT id, format, category, text, html, color, file_path, created_at, copy_count,
                     image, image_width, image_height
              FROM clipboard_items
-             WHERE created_at > ?
+             WHERE source_device IS NULL
+               AND (created_at > ? OR (created_at = ? AND id > ?))
              ORDER BY created_at ASC, id ASC
              LIMIT ?",
         )
         .bind(since_ts)
+        .bind(since_ts)
+        .bind(since_id)
         .bind(limit)
         .fetch_all(pool)
         .await?
@@ -643,22 +746,29 @@ pub async fn sync_export_items(
             "SELECT id, format, category, text, html, color, file_path, created_at, copy_count,
                     NULL AS image, NULL AS image_width, NULL AS image_height
              FROM clipboard_items
-             WHERE created_at > ?
+             WHERE source_device IS NULL
+               AND (created_at > ? OR (created_at = ? AND id > ?))
              ORDER BY created_at ASC, id ASC
              LIMIT ?",
         )
         .bind(since_ts)
+        .bind(since_ts)
+        .bind(since_id)
         .bind(limit)
         .fetch_all(pool)
         .await?
     };
 
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            row.into_export_item(SYNC_IMAGE_MAX_DIMENSION, SYNC_IMAGE_MAX_BASE64_BYTES)
-        })
-        .collect())
+    // 图片缩放与 PNG 编码移到阻塞线程池，不占用 Tokio worker
+    tokio::task::spawn_blocking(move || {
+        rows.into_iter()
+            .map(|row| {
+                row.into_export_item(SYNC_IMAGE_MAX_DIMENSION, SYNC_IMAGE_MAX_BASE64_BYTES)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|err| sqlx::Error::Protocol(format!("导出编码线程异常: {err}")))
 }
 
 /// 写入对端推来的记录。
@@ -747,21 +857,23 @@ pub async fn enforce_image_budget(pool: &SqlitePool) -> Result<u64, sqlx::Error>
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM clipboard_items
              WHERE image IS NOT NULL
-             ORDER BY created_at ASC
-             LIMIT 5",
+             ORDER BY created_at ASC, id ASC
+             LIMIT 10",
         )
         .fetch_all(pool)
         .await?;
         if ids.is_empty() {
             break;
         }
+        let mut tx = pool.begin().await?;
         for id in ids {
-            sqlx::query("DELETE FROM clipboard_items WHERE id = ?")
+            deleted += sqlx::query("DELETE FROM clipboard_items WHERE id = ?")
                 .bind(id)
-                .execute(pool)
-                .await?;
-            deleted += 1;
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
         }
+        tx.commit().await?;
     }
     Ok(deleted)
 }
@@ -796,11 +908,12 @@ pub async fn optimize_image_storage(
                 Ok(_) => break,
                 Err(error) if attempt < 2 => {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    if attempt == 1 {
-                        eprintln!("vacuum retry failed: {error}");
-                    }
+                    crate::clipboard::log_line(&format!("storage: vacuum retry {} failed: {error}", attempt + 1));
                 }
-                Err(_) => break,
+                Err(error) => {
+                    crate::clipboard::log_line(&format!("storage: vacuum failed after retries: {error}"));
+                    break;
+                }
             }
         }
     }
@@ -821,25 +934,26 @@ pub async fn optimize_image_storage(
     })
 }
 
-/// 把旧库里按 RGBA 存的图片逐批压成 PNG，返回转换条数。
+/// 把旧库里按 RGBA 存的图片逐批压成 PNG 并同步更新 content_hash，无法修复的损坏行直接清理。
 async fn compress_legacy_images(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
     let mut converted = 0_u64;
     for table in ["clipboard_items", "favorites"] {
         loop {
-            // 已经在 PNG 里的行直接跳过；SQLite 侧先过滤，避免把大 BLOB 全读出来
-            let rows = sqlx::query_as::<_, (i64, Vec<u8>, Option<i64>, Option<i64>)>(&format!(
-                "SELECT id, image, image_width, image_height FROM {table}
-                 WHERE image IS NOT NULL
-                   AND substr(image, 1, 8) <> {PNG_MAGIC_SQL}
-                 LIMIT 8"
-            ))
+            let rows = sqlx::query_as::<_, (i64, Vec<u8>, Option<i64>, Option<i64>, Option<String>)>(
+                &format!(
+                    "SELECT id, image, image_width, image_height, content_hash FROM {table}
+                     WHERE image IS NOT NULL
+                       AND substr(image, 1, 8) <> {PNG_MAGIC_SQL}
+                     LIMIT 8"
+                ),
+            )
             .fetch_all(pool)
             .await?;
             if rows.is_empty() {
                 break;
             }
 
-            for (id, bytes, width, height) in rows {
+            for (id, bytes, width, height, old_hash) in rows {
                 let encoded = width
                     .zip(height)
                     .and_then(|(width, height)| {
@@ -853,27 +967,67 @@ async fn compress_legacy_images(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
 
                 match encoded {
                     Some((png, width, height)) => {
-                        sqlx::query(&format!(
-                            "UPDATE {table} SET image = ?, image_width = ?, image_height = ? WHERE id = ?"
+                        let new_hash = content_fingerprint(&NewClipboardItem {
+                            format: "image".to_string(),
+                            category: "image".to_string(),
+                            text: None,
+                            html: None,
+                            file_path: None,
+                            color: None,
+                            image: Some(png.clone()),
+                            image_width: Some(width),
+                            image_height: Some(height),
+                            created_at: 0,
+                        });
+                        let mut tx = pool.begin().await?;
+                        let conflict: Option<i64> = sqlx::query_scalar(&format!(
+                            "SELECT id FROM {table} WHERE content_hash = ? AND id <> ? LIMIT 1"
                         ))
-                        .bind(png)
-                        .bind(width)
-                        .bind(height)
+                        .bind(&new_hash)
                         .bind(id)
-                        .execute(pool)
+                        .fetch_optional(&mut *tx)
                         .await?;
+                        if conflict.is_some() {
+                            sqlx::query(&format!("DELETE FROM {table} WHERE id = ?"))
+                                .bind(id)
+                                .execute(&mut *tx)
+                                .await?;
+                        } else {
+                            sqlx::query(&format!(
+                                "UPDATE {table} SET image = ?, image_width = ?, image_height = ?, content_hash = ? WHERE id = ?"
+                            ))
+                            .bind(&png)
+                            .bind(width)
+                            .bind(height)
+                            .bind(&new_hash)
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await?;
+                            // 历史表更新指纹时顺带同步收藏表对应项，避免星标状态断开
+                            if table == "clipboard_items" {
+                                if let Some(ref prev) = old_hash {
+                                    let _ = sqlx::query(
+                                        "UPDATE OR IGNORE favorites SET content_hash = ? WHERE content_hash = ?",
+                                    )
+                                    .bind(&new_hash)
+                                    .bind(prev)
+                                    .execute(&mut *tx)
+                                    .await;
+                                }
+                            }
+                        }
+                        tx.commit().await?;
                         converted += 1;
                     }
                     None => {
-                        // 尺寸对不上的损坏记录：清掉 BLOB，别让迁移反复卡在同一行
-                        sqlx::query(&format!("UPDATE {table} SET image = NULL WHERE id = ?"))
+                        // 尺寸/像素完全损坏的记录：直接删除，避免列表里留下一张永远点不开的坏卡片
+                        sqlx::query(&format!("DELETE FROM {table} WHERE id = ?"))
                             .bind(id)
                             .execute(pool)
                             .await?;
                     }
                 }
             }
-            // 一批压缩完让出 CPU：大库迁移时不要长时间占满一个核心，避免整机发卡
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         }
     }

@@ -105,6 +105,16 @@ export async function checkForUpdate(silent = false): Promise<boolean> {
     state.error = silent ? "" : "当前环境不支持自动更新";
     return false;
   }
+  if (
+    state.phase === "checking" ||
+    state.phase === "downloading" ||
+    state.phase === "installing"
+  ) {
+    return false;
+  }
+  if (state.phase === "ready" && pendingUpdate) {
+    return true;
+  }
 
   state.phase = "checking";
   state.error = "";
@@ -187,8 +197,13 @@ export async function installUpdate(): Promise<void> {
   if (!update || state.phase !== "ready") return;
 
   state.phase = "installing";
+  state.error = "";
   try {
     await update.install();
+    // macOS / Linux 下 update.install() 只替换应用包而不自动重启，必须调用 relaunch()；
+    // Windows 下 NSIS 通常已接管退出，若进程仍在也会安全触发重启。
+    const { relaunch } = await import("@tauri-apps/plugin-process");
+    await relaunch();
   } catch (error) {
     state.phase = "ready";
     state.error = `安装失败：${describeError(error)}`;

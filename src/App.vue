@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch } from "vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { Calendar, DocumentCopy, Moon, Setting, Star, StarFilled, Sunny } from "@element-plus/icons-vue";
-import type { ClipboardItem, DateRangeType, DateRange } from "@/types";
+import { listen } from "@tauri-apps/api/event";
+import type { ClipboardItem, DateRangeType } from "@/types";
 import {
   fetchHistoryByDate,
-  getClipboardImage,
   setClipboard,
   getHotkey,
   setHotkey,
@@ -19,15 +19,12 @@ import {
   isDockVisible,
   setDockVisible,
   hasAccessibilityPermission,
-  requestAccessibilityPermission,
   repairAccessibilityPermission,
-  openAccessibilitySettings,
   clearHistory,
   toggleFavorite,
   subscribeClipboardUpdates
 } from "@/services/api";
 import { setThemeMode } from "@/services/theme";
-import { openImageViewer } from "@/services/imageViewer";
 import {
   checkForUpdate,
   initAutoUpdate,
@@ -36,6 +33,15 @@ import {
   updateState
 } from "@/services/update";
 import { defaultHotkey, defaultCaptureHotkey } from "@/services/platform";
+import {
+  formatClock,
+  getSingleDateRange,
+  itemTypeLabel,
+  previewClipboardImage,
+  safeCssColor,
+  shortPreview
+} from "@/utils/clipboardFormat";
+import HighlightedText from "@/components/HighlightedText.vue";
 import HistoryManager from "@/components/HistoryManager.vue";
 import FavoritesView from "@/components/FavoritesView.vue";
 import LazyClipboardImage from "@/components/LazyClipboardImage.vue";
@@ -52,25 +58,14 @@ const selectedId = ref<number | null>(null);
 const activeDate = ref<DateRangeType>("today");
 const customDate = ref<Date>(new Date());
 const currentHotkey = ref(defaultHotkey);
-const newHotkey = ref("");
-/** 截图快捷键：与面板热键各自独立生效 */
 const currentCaptureHotkey = ref(defaultCaptureHotkey);
-const newCaptureHotkey = ref("");
 const autostart = ref(false);
-/** Dock 图标可见性（仅 macOS）：默认隐藏，与 Rust 侧的初始值保持一致 */
-const dockVisible = ref(true);
-/** 是否已获得「辅助功能」权限（仅 macOS 有意义）：没有它就无法模拟 ⌘V 自动粘贴 */
+const dockVisible = ref(false);
 const accessibilityGranted = ref(true);
-/** 是否已获得「屏幕录制」权限（仅 macOS 有意义）：没有它截图抓不到画面 */
 const screenRecordingGranted = ref(true);
-/** 是否正在执行「一键修复」，用于按钮 loading */
 const accessibilityRepairing = ref(false);
 const activeTab = ref("clipboard");
 
-/**
- * 左侧主导航：固定三项，不再随功能增减而变动。
- * 后续要加模块时在这里补一项，再在模板里加对应的 v-else-if 内容分支。
- */
 const mainTabs: Array<{ id: string; label: string; icon: unknown }> = [
   { id: "clipboard", label: "剪贴板", icon: DocumentCopy },
   { id: "favorites", label: "收藏", icon: Star },
@@ -78,12 +73,10 @@ const mainTabs: Array<{ id: string; label: string; icon: unknown }> = [
   { id: "settings", label: "设置", icon: Setting }
 ];
 
-/** 侧边栏选中项对应的右侧标题 */
-const activeTabLabel = computed(() => mainTabs.find((tab) => tab.id === activeTab.value)?.label ?? "");
+const activeTabLabel = computed(
+  () => mainTabs.find((tab) => tab.id === activeTab.value)?.label ?? ""
+);
 
-// 当前生效的深浅色（含"跟随系统"解析后的结果）。
-// 通过监听 html 的 data-theme 属性变化感知所有来源的切换：
-// 快捷按钮、设置面板、以及来自快捷窗口的同步事件。
 const resolvedDark = ref(document.documentElement.dataset.theme === "dark");
 let themeObserver: MutationObserver | null = null;
 
@@ -98,61 +91,18 @@ const selectedItem = computed(() => {
   return items.value[0] ?? null;
 });
 
-const categoryLabel: Record<ClipboardItem["category"], string> = {
-  link: "链接",
-  image: "图片",
-  text: "文本",
-  file: "文件",
-  folder: "文件夹"
-};
-
-const formatLabel: Record<ClipboardItem["format"], string> = {
-  text: "文本",
-  image: "图片",
-  html: "HTML",
-  file: "文件",
-  color: "颜色"
-};
-
 const debounceHandle = ref<number | null>(null);
 const unlistenHandle = ref<(() => void) | null>(null);
-
-function getDateRange(type: DateRangeType): DateRange {
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  
-  switch(type) {
-    case "today":
-      return {
-        startTs: today.getTime(),
-        endTs: today.getTime() + 86400000 - 1
-      };
-    case "yesterday":
-      const yesterday = new Date(today.getTime() - 86400000);
-      return {
-        startTs: yesterday.getTime(),
-        endTs: yesterday.getTime() + 86400000 - 1
-      };
-    case "beforeYesterday":
-      const beforeYesterday = new Date(today.getTime() - 172800000);
-      return {
-        startTs: beforeYesterday.getTime(),
-        endTs: beforeYesterday.getTime() + 86400000 - 1
-      };
-    case "custom":
-      const custom = new Date(customDate.value.getFullYear(), customDate.value.getMonth(), customDate.value.getDate());
-      return {
-        startTs: custom.getTime(),
-        endTs: custom.getTime() + 86400000 - 1
-      };
-  }
-}
+const unlistenHotkeyWarning = ref<(() => void) | null>(null);
+let loadRequestId = 0;
 
 async function loadHistory() {
+  const requestId = ++loadRequestId;
   loading.value = true;
   try {
-    const range = getDateRange(activeDate.value);
+    const range = getSingleDateRange(activeDate.value, customDate.value);
     const data = await fetchHistoryByDate(range.startTs, range.endTs, query.value);
+    if (requestId !== loadRequestId) return;
     items.value = data;
     if (data.length === 0) {
       selectedId.value = null;
@@ -163,10 +113,13 @@ async function loadHistory() {
       selectedId.value = data[0].id;
     }
   } catch (err) {
+    if (requestId !== loadRequestId) return;
     console.error("加载历史失败", err);
     ElMessage.error("加载历史失败，请稍后重试。");
   } finally {
-    loading.value = false;
+    if (requestId === loadRequestId) {
+      loading.value = false;
+    }
   }
 }
 
@@ -175,7 +128,8 @@ function scheduleLoad() {
     window.clearTimeout(debounceHandle.value);
   }
   debounceHandle.value = window.setTimeout(() => {
-    loadHistory();
+    debounceHandle.value = null;
+    void loadHistory();
   }, 300);
 }
 
@@ -188,198 +142,106 @@ async function handleItemClick(item: ClipboardItem) {
   try {
     await setClipboard(item.id);
     ElMessage.success("已写入剪贴板，可直接粘贴。");
-  } catch (err) {
+  } catch {
     ElMessage.error("写入剪贴板失败。");
   }
 }
 
-/** 收藏切换：本地先改状态给即时反馈，后端广播随后会再刷新整表。 */
+function handleListKeydown(event: KeyboardEvent) {
+  if (items.value.length === 0) return;
+  const idx = items.value.findIndex((item) => item.id === selectedItem.value?.id);
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    const next = Math.min(items.value.length - 1, idx < 0 ? 0 : idx + 1);
+    selectedId.value = items.value[next].id;
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    const prev = Math.max(0, idx < 0 ? 0 : idx - 1);
+    selectedId.value = items.value[prev].id;
+  } else if (event.key === "Enter" && selectedItem.value) {
+    event.preventDefault();
+    void handleItemClick(selectedItem.value);
+  }
+}
+
 async function handleToggleFavorite(item: ClipboardItem) {
   try {
     const favorited = await toggleFavorite(item.id);
     item.favorited = favorited;
     ElMessage.success(favorited ? "已收藏" : "已取消收藏");
-  } catch (err) {
+  } catch {
     ElMessage.error("收藏操作失败。");
   }
 }
 
 function handleDateChange() {
-  loadHistory();
+  void loadHistory();
 }
 
-/**
- * 点击历史记录里的图片缩略图：打开全局全屏预览。
- * 缩略图本身是懒加载的，这里按需再读一次原始 Base64，避免拿到的是压缩过的缩略图。
- */
 async function handleImageClick(item: ClipboardItem) {
-  try {
-    const data = await getClipboardImage(item.id, true);
-    if (!data) {
-      ElMessage.warning("图片已失效或读取失败。");
-      return;
-    }
-    openImageViewer(`data:image/png;base64,${data}`, `剪贴板图片_${formatTime(item.createdAt).replace(":", "")}`);
-  } catch (err) {
-    ElMessage.error("读取图片失败。");
-  }
+  await previewClipboardImage(item, "history", "剪贴板图片");
 }
 
-function formatTime(ts: number) {
-  const date = new Date(ts);
-  return `${date.getHours().toString().padStart(2, "0")}:${date
-    .getMinutes()
-    .toString()
-    .padStart(2, "0")}`;
-}
-
-function escapeHtml(input: string) {
-  return input
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/\"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function highlightText(text: string, keyword: string) {
-  const safe = escapeHtml(text);
-  if (!keyword.trim()) return safe;
-  const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return safe.replace(new RegExp(escaped, "gi"), (match) => `<mark>${match}</mark>`);
-}
-
-function shortPreview(item: ClipboardItem) {
-  if (item.format === "image") {
-    return "[图片]";
-  }
-  if (item.format === "file") {
-    return filePreview(item);
-  }
-  if (item.format === "color") {
-    return item.color ?? item.text ?? "[颜色]";
-  }
-  return item.text ?? item.html ?? "";
-}
-
-/**
- * 文件/文件夹记录的内容预览：始终展示完整路径；
- * 多选时展示首个路径并标注数量（粘贴时会写入全部路径）。
- */
-function filePreview(item: ClipboardItem) {
-  const paths = (item.text ?? item.filePath ?? "")
-    .split(/\r?\n/)
-    .map((path) => path.trim())
-    .filter(Boolean);
-  if (paths.length === 0) {
-    return "[文件]";
-  }
-  if (paths.length === 1) {
-    return paths[0];
-  }
-  return `${paths[0]} 等 ${paths.length} 个路径`;
-}
-
-/** 类型文案：文件夹单独展示，其余沿用「分类 / 格式」 */
-function itemTypeLabel(item: ClipboardItem) {
-  if (item.category === "folder") {
-    return "文件夹";
-  }
-  return `${categoryLabel[item.category]} / ${formatLabel[item.format]}`;
-}
-
-async function clearData() {
-  try {
-    await clearHistory();
-    ElMessage.success("数据已清空");
-    await loadHistory();
-  } catch (err) {
-    ElMessage.error("清空数据失败");
-  }
-}
-
-/**
- * 切换左侧导航：切到设置页时额外读一份外部状态，
- * 保证快捷键输入框与开机启动开关显示的是实际生效值。
- */
 async function selectTab(id: string) {
-  if (id === "settings") {
-    newHotkey.value = currentHotkey.value;
-    newCaptureHotkey.value = currentCaptureHotkey.value;
-    autostart.value = await isAutostartEnabled();
-    dockVisible.value = await isDockVisible();
-    accessibilityGranted.value = await hasAccessibilityPermission();
-    screenRecordingGranted.value = await hasScreenRecordingPermission();
-  }
   activeTab.value = id;
 
-  // 停在设置页且尚未授权时开着轮询：用户去系统设置拨完开关切回来，
-  // 徽标会自动翻绿，不必再手动点一次「重新检测」。
-  if (id === "settings" && !accessibilityGranted.value) {
+  if (id === "clipboard") {
+    stopAccessibilityPolling();
+    void loadHistory();
+    return;
+  }
+
+  if (id !== "settings") {
+    stopAccessibilityPolling();
+    return;
+  }
+
+  const results = await Promise.allSettled([
+    getHotkey(),
+    getCaptureHotkey(),
+    isAutostartEnabled(),
+    isDockVisible(),
+    hasAccessibilityPermission(),
+    hasScreenRecordingPermission()
+  ]);
+  if (activeTab.value !== "settings") return;
+
+  if (results[0].status === "fulfilled") currentHotkey.value = results[0].value;
+  if (results[1].status === "fulfilled") currentCaptureHotkey.value = results[1].value;
+  if (results[2].status === "fulfilled") autostart.value = results[2].value;
+  if (results[3].status === "fulfilled") dockVisible.value = results[3].value;
+  if (results[4].status === "fulfilled") accessibilityGranted.value = results[4].value;
+  if (results[5].status === "fulfilled") screenRecordingGranted.value = results[5].value;
+
+  if (!accessibilityGranted.value) {
     startAccessibilityPolling();
   } else {
     stopAccessibilityPolling();
   }
 }
 
-/**
- * 开机启动开关：与外观设置一致，改动即时生效并写入系统启动项。
- */
 async function handleAutostartChange(value: boolean) {
   autostart.value = value;
   try {
     await setAutostart(value);
     ElMessage.success(value ? "已开启开机启动" : "已关闭开机启动");
-  } catch (err) {
-    // 失败时回滚开关，避免界面显示与系统实际状态不一致
+  } catch {
     autostart.value = !value;
     ElMessage.error("设置开机启动失败");
   }
 }
 
-/**
- * Dock 图标开关：与开机启动一致，改动即时下发到系统，失败回滚。
- */
 async function handleDockVisibleChange(value: boolean) {
   dockVisible.value = value;
   try {
     await setDockVisible(value);
     ElMessage.success(value ? "已显示 Dock 图标" : "已隐藏 Dock 图标，可从菜单栏图标进入");
-  } catch (err) {
+  } catch {
     dockVisible.value = !value;
     ElMessage.error("设置 Dock 图标失败");
   }
 }
 
-/**
- * 申请「辅助功能」权限。
- *
- * 顺序很关键：先让 Rust 侧调 `AXIsProcessTrustedWithOptions(prompt: true)`，
- * 系统才会把**当前这份二进制**登记进授权列表，然后再打开设置页。反过来先开设置页，
- * 用户在列表里拨的很可能是旧版本留下的那条记录，于是"开关是绿的、程序仍无权限"。
- */
-async function handleRequestAccessibility() {
-  try {
-    const granted = await requestAccessibilityPermission();
-    accessibilityGranted.value = granted;
-    if (granted) {
-      ElMessage.success("已获得辅助功能权限，选中条目后即可自动粘贴");
-      return;
-    }
-    await openAccessibilitySettings();
-    ElMessage.info("请在系统设置里打开 Xpaste 的开关，然后回到这里点「重新检测」");
-  } catch {
-    ElMessage.error("打开辅助功能设置失败");
-  }
-}
-
-/**
- * 一键修复授权。
- *
- * 与「去授权」的区别：这里会先删掉系统里那条绑着旧签名的失效记录。
- * 不删的话，用户无论怎么拨开关都不会生效——那条记录永远匹配不上当前这份二进制，
- * 表现就是"系统设置里明明是开的，程序还是说没权限"。
- */
 async function handleRepairAccessibility() {
   if (accessibilityRepairing.value) return;
   accessibilityRepairing.value = true;
@@ -400,12 +262,6 @@ async function handleRepairAccessibility() {
   }
 }
 
-/**
- * 设置页停留期间轮询授权状态。
- *
- * 用户去系统设置拨开关、再切回来这一步，手动点「重新检测」很容易忘；
- * 轮询到就绪后自动把徽标翻绿并提示，省掉一次来回。
- */
 let accessibilityTimer: number | null = null;
 
 function stopAccessibilityPolling() {
@@ -418,11 +274,7 @@ function stopAccessibilityPolling() {
 function startAccessibilityPolling() {
   if (accessibilityTimer !== null) return;
   accessibilityTimer = window.setInterval(async () => {
-    if (activeTab.value !== "settings") {
-      stopAccessibilityPolling();
-      return;
-    }
-    if (accessibilityGranted.value) {
+    if (activeTab.value !== "settings" || accessibilityGranted.value) {
       stopAccessibilityPolling();
       return;
     }
@@ -434,7 +286,6 @@ function startAccessibilityPolling() {
   }, 1500);
 }
 
-/** 仅重新读取一次授权状态，用于用户从系统设置回来后的确认 */
 async function handleRefreshAccessibility() {
   accessibilityGranted.value = await hasAccessibilityPermission();
   if (accessibilityGranted.value) {
@@ -445,60 +296,36 @@ async function handleRefreshAccessibility() {
   }
 }
 
-/** 快捷键防抖句柄：输入过程中不反复调后端 */
-let hotkeyDebounce: number | null = null;
-let captureHotkeyDebounce: number | null = null;
-
-/**
- * 快捷键输入即时生效：停止输入 600ms 后写入，避免每敲一个字符就注册一次全局热键。
- */
-function handleHotkeyChange(value: string) {
-  newHotkey.value = value;
-  if (hotkeyDebounce != null) {
-    window.clearTimeout(hotkeyDebounce);
-  }
+async function handleHotkeyApply(value: string) {
   const next = value.trim();
   if (!next || next === currentHotkey.value) return;
-  hotkeyDebounce = window.setTimeout(async () => {
-    try {
-      await setHotkey(next);
-      currentHotkey.value = next;
-      ElMessage.success(`快捷键已更新为 ${next}`);
-    } catch (err) {
-      newHotkey.value = currentHotkey.value;
-      ElMessage.error("设置快捷键失败");
-    }
-  }, 600);
+  try {
+    await setHotkey(next);
+    currentHotkey.value = await getHotkey();
+    ElMessage.success(`快捷键已更新为 ${currentHotkey.value}`);
+  } catch (err) {
+    const previous = currentHotkey.value;
+    currentHotkey.value = "";
+    currentHotkey.value = previous;
+    ElMessage.error(typeof err === "string" ? err : "设置快捷键失败");
+  }
 }
 
-/**
- * 截图快捷键输入即时生效：与面板热键同一套防抖逻辑，但两份配置各自独立。
- */
-function handleCaptureHotkeyChange(value: string) {
-  newCaptureHotkey.value = value;
-  if (captureHotkeyDebounce != null) {
-    window.clearTimeout(captureHotkeyDebounce);
-  }
+async function handleCaptureHotkeyApply(value: string) {
   const next = value.trim();
   if (!next || next === currentCaptureHotkey.value) return;
-  captureHotkeyDebounce = window.setTimeout(async () => {
-    try {
-      await setCaptureHotkey(next);
-      currentCaptureHotkey.value = next;
-      ElMessage.success(`截图快捷键已更新为 ${next}`);
-    } catch (err) {
-      newCaptureHotkey.value = currentCaptureHotkey.value;
-      ElMessage.error(typeof err === "string" ? err : "设置截图快捷键失败");
-    }
-  }, 600);
+  try {
+    await setCaptureHotkey(next);
+    currentCaptureHotkey.value = await getCaptureHotkey();
+    ElMessage.success(`截图快捷键已更新为 ${currentCaptureHotkey.value}`);
+  } catch (err) {
+    const previous = currentCaptureHotkey.value;
+    currentCaptureHotkey.value = "";
+    currentCaptureHotkey.value = previous;
+    ElMessage.error(typeof err === "string" ? err : "设置截图快捷键失败");
+  }
 }
 
-/**
- * 申请「屏幕录制」权限。
- *
- * 与「辅助功能」不同：屏幕录制没有"旧记录失效"的问题，但授权后系统要求应用
- * 重新启动才会真正放开，所以这里只负责把用户送到设置页并说明这一点。
- */
 async function handleRequestScreenRecording() {
   try {
     const granted = await requestScreenRecordingPermission();
@@ -525,17 +352,30 @@ async function handleRefreshScreenRecording() {
 
 async function clearDataInSettings() {
   try {
+    await ElMessageBox.confirm(
+      "确定要清空所有剪贴板历史记录吗？此操作不可恢复（收藏夹记录不会被清空）。",
+      "确认清理存储",
+      {
+        type: "error",
+        confirmButtonText: "确认清空",
+        cancelButtonText: "取消"
+      }
+    );
+  } catch {
+    return;
+  }
+
+  try {
     await clearHistory();
-    ElMessage.success("数据已清空");
+    ElMessage.success("历史记录已清空");
     await loadHistory();
-  } catch (err) {
+  } catch {
     ElMessage.error("清空数据失败");
   }
 }
 
 /* ===== 自动更新 ===== */
 
-/** 设置面板里的"检查更新"：手动触发，结果直接反馈在按钮旁边 */
 const updateChecking = ref(false);
 
 const updateStatusText = computed(() => {
@@ -575,7 +415,6 @@ async function handleCheckUpdate() {
   }
 }
 
-/** 已下载完成时，"检查更新"按钮变成"重启安装" */
 async function handleUpdateAction() {
   if (updateState.phase === "ready") {
     await installUpdate();
@@ -586,11 +425,7 @@ async function handleUpdateAction() {
 
 onMounted(async () => {
   await loadHistory();
-
-  // 启动时自动检查更新（开发模式与浏览器预览会自动跳过）
   void initAutoUpdate();
-
-  // 多设备同步：已启用则拉起轮询；未启用时它自己会安静返回
   startSync();
 
   themeObserver = new MutationObserver(() => {
@@ -601,41 +436,45 @@ onMounted(async () => {
     attributeFilter: ["data-theme"]
   });
 
-  // 加载当前快捷键
   currentHotkey.value = await getHotkey();
   currentCaptureHotkey.value = await getCaptureHotkey();
-  // 加载自启动状态
   autostart.value = await isAutostartEnabled();
 
   try {
-    const unlisten = await subscribeClipboardUpdates(() => {
-      console.log("clipboard://updated event received");
-      loadHistory();
+    unlistenHandle.value = await subscribeClipboardUpdates(() => {
+      void loadHistory();
     });
-    unlistenHandle.value = unlisten;
-    console.log("clipboard://updated listener registered");
   } catch (err) {
     console.error("clipboard://updated listener failed", err);
   }
+
+  try {
+    unlistenHotkeyWarning.value = await listen<string>("hotkey://warning", (event) => {
+      if (event.payload) {
+        ElMessage.warning({ message: event.payload, duration: 6000 });
+      }
+    });
+  } catch {
+    // 非 Tauri 环境静默忽略
+  }
 });
+
 onBeforeUnmount(() => {
   themeObserver?.disconnect();
   stopAccessibilityPolling();
   stopSync();
-  if (hotkeyDebounce != null) {
-    window.clearTimeout(hotkeyDebounce);
+  if (debounceHandle.value != null) {
+    window.clearTimeout(debounceHandle.value);
+    debounceHandle.value = null;
   }
-  if (captureHotkeyDebounce != null) {
-    window.clearTimeout(captureHotkeyDebounce);
-  }
-  if (unlistenHandle.value) {
-    unlistenHandle.value();
-  }
+  unlistenHandle.value?.();
+  unlistenHotkeyWarning.value?.();
 });
+
 watch(query, scheduleLoad);
 watch(customDate, () => {
   if (activeDate.value === "custom") {
-    loadHistory();
+    void loadHistory();
   }
 });
 </script>
@@ -646,17 +485,14 @@ watch(customDate, () => {
     <UpdateDialog />
     <ImageViewer />
 
-    <!-- 左侧固定侧边栏：品牌区 + 主导航 + 底部用户区 -->
+    <!-- 左侧固定侧边栏 -->
     <aside class="sidebar">
-      <!-- 品牌区同时充当标题栏拖拽区。
-           macOS 的红绿灯由窗口服务器原生绘制（Overlay 标题栏），这里只留品牌，
-           并用 CSS 让出左侧 72pt 的红绿灯位，位置与系统一致。 -->
       <div class="sidebar-brand" data-tauri-drag-region>
         <span class="brand-logo" aria-hidden="true">X</span>
         <span class="brand-name">Xpaste</span>
       </div>
 
-      <nav class="sidebar-nav">
+      <nav class="sidebar-nav" aria-label="主导航">
         <button
           v-for="tab in mainTabs"
           :key="tab.id"
@@ -670,24 +506,12 @@ watch(customDate, () => {
           <span class="sidebar-item-label">{{ tab.label }}</span>
         </button>
       </nav>
-
-      <!-- 底部用户区：登录/账户入口的预留位，功能上线前只占位不渲染内容 -->
-      <div class="sidebar-footer">
-        <div class="user-slot" title="用户中心即将上线" aria-hidden="true">
-          <span class="user-avatar"></span>
-          <span class="user-text">
-            <i class="user-name">未登录</i>
-            <i class="user-sub">即将上线</i>
-          </span>
-        </div>
-      </div>
     </aside>
 
     <!-- 右侧主列：标题栏 + 内容区 -->
     <div class="main-column">
       <header class="main-header" data-tauri-drag-region>
         <h1 class="page-title">{{ activeTabLabel }}</h1>
-        <!-- 标题栏中部的空白拖拽区：窗口主要靠它拖动，双击可最大化 -->
         <div class="header-drag" data-tauri-drag-region></div>
         <div class="header-actions">
           <button
@@ -705,114 +529,194 @@ watch(customDate, () => {
       </header>
 
       <main class="main-content">
-      <!-- 剪贴板页面 -->
-      <div v-if="activeTab === 'clipboard'" class="content">
-      <section class="panel">
-        <div class="panel-header">
-          <span>历史记录</span>
-          <div style="display: flex; gap: 12px; align-items: center;">
-            <el-input
-              v-model="query"
-              placeholder="搜索剪贴板历史..."
-              clearable
-              style="max-width: 240px"
-            />
-            <span style="font-size: 12px; color: var(--muted)">{{ items.length }} 条</span>
-          </div>
-        </div>
-        <div class="date-tabs">
-          <el-tabs v-model="activeDate" @tab-change="handleDateChange">
-            <el-tab-pane label="今天" name="today" />
-            <el-tab-pane label="昨天" name="yesterday" />
-            <el-tab-pane label="前天" name="beforeYesterday" />
-            <el-tab-pane label="自定义" name="custom">
-              <el-date-picker
-                v-model="customDate"
-                type="date"
-                placeholder="选择日期"
-                style="width: 100%; margin-top: 8px"
-              />
-            </el-tab-pane>
-          </el-tabs>
-        </div>
-        <div class="panel-body">
-          <div
-            v-for="item in items"
-            :key="item.id"
-            class="history-item"
-            :class="{ active: item.id === selectedItem?.id }"
-            @click="handleItemClick(item)"
-          >
-            <div class="history-meta">
-              <span>{{ itemTypeLabel(item) }}</span>
-              <span class="history-meta-right">
-                <button
-                  type="button"
-                  class="fav-star-btn"
-                  :class="{ 'is-favorited': item.favorited }"
-                  :title="item.favorited ? '取消收藏' : '收藏'"
-                  @click.stop="handleToggleFavorite(item)"
-                >
-                  <el-icon :size="14">
-                    <StarFilled v-if="item.favorited" />
-                    <Star v-else />
-                  </el-icon>
-                </button>
-                <span>{{ formatTime(item.createdAt) }}</span>
-              </span>
+        <!-- 剪贴板页面 -->
+        <div v-if="activeTab === 'clipboard'" class="content">
+          <section class="panel">
+            <div class="panel-header">
+              <span>历史记录</span>
+              <div class="panel-toolbar">
+                <el-input
+                  v-model="query"
+                  placeholder="搜索剪贴板历史..."
+                  clearable
+                  style="max-width: 240px"
+                />
+                <span class="item-count">{{ items.length }} 条</span>
+              </div>
+            </div>
+            <div class="date-tabs">
+              <el-tabs v-model="activeDate" @tab-change="handleDateChange">
+                <el-tab-pane label="今天" name="today" />
+                <el-tab-pane label="昨天" name="yesterday" />
+                <el-tab-pane label="前天" name="beforeYesterday" />
+                <el-tab-pane label="自定义" name="custom">
+                  <el-date-picker
+                    v-model="customDate"
+                    type="date"
+                    :clearable="false"
+                    placeholder="选择日期"
+                    style="width: 100%; margin-top: 8px"
+                  />
+                </el-tab-pane>
+              </el-tabs>
             </div>
             <div
-              v-if="item.format === 'image'"
-              class="history-image-preview"
-              title="点击查看大图"
-              @click.stop="handleImageClick(item)"
+              class="panel-body"
+              tabindex="0"
+              v-loading="loading && items.length === 0"
+              @keydown="handleListKeydown"
             >
-              <LazyClipboardImage :item-id="item.id" class="thumbnail" alt="预览" />
-              <span class="image-expand-hint">点击查看大图</span>
+              <div
+                v-for="item in items"
+                :key="item.id"
+                class="history-item"
+                :class="{ active: item.id === selectedItem?.id }"
+                role="button"
+                tabindex="0"
+                @click="handleItemClick(item)"
+                @keydown.enter.prevent="handleItemClick(item)"
+              >
+                <div class="history-meta">
+                  <span>{{ itemTypeLabel(item) }}</span>
+                  <span class="history-meta-right">
+                    <button
+                      type="button"
+                      class="fav-star-btn"
+                      :class="{ 'is-favorited': item.favorited }"
+                      :title="item.favorited ? '取消收藏' : '收藏'"
+                      @click.stop="handleToggleFavorite(item)"
+                    >
+                      <el-icon :size="14">
+                        <StarFilled v-if="item.favorited" />
+                        <Star v-else />
+                      </el-icon>
+                    </button>
+                    <span
+                      v-if="item.sourceDevice"
+                      class="source-device"
+                      :title="`这一条来自 ${item.sourceDevice}`"
+                    >{{ item.sourceDevice }}</span>
+                    <span>{{ formatClock(item.createdAt) }}</span>
+                    <button
+                      v-if="item.format === 'image'"
+                      type="button"
+                      class="inline-preview-btn"
+                      title="放大查看原图"
+                      @click.stop="handleImageClick(item)"
+                    >
+                      预览
+                    </button>
+                  </span>
+                </div>
+                <div v-if="item.format === 'image'" class="history-image-preview">
+                  <LazyClipboardImage :item-id="item.id" class="thumbnail" alt="预览" />
+                </div>
+                <div v-else-if="item.format === 'color'" class="history-preview color-preview-row">
+                  <span
+                    v-if="safeCssColor(item.color || item.text)"
+                    class="inline-color-swatch"
+                    :style="{ backgroundColor: safeCssColor(item.color || item.text) ?? undefined }"
+                  />
+                  <HighlightedText :text="shortPreview(item)" :keyword="query" />
+                </div>
+                <div v-else class="history-preview">
+                  <HighlightedText :text="shortPreview(item)" :keyword="query" />
+                </div>
+              </div>
+              <el-empty v-if="!loading && items.length === 0" description="暂无记录" />
             </div>
-            <div v-else class="history-preview" v-html="highlightText(shortPreview(item), query)" />
-          </div>
-          <el-empty v-if="!loading && items.length === 0" description="暂无记录" />
+          </section>
         </div>
-      </section>
-    </div>
 
-    <!-- 收藏页面 -->
-      <FavoritesView v-else-if="activeTab === 'favorites'" />
+        <!-- 收藏页面 -->
+        <FavoritesView v-else-if="activeTab === 'favorites'" />
 
-    <!-- 历史管理页面 -->
-      <div v-else-if="activeTab === 'history'" class="history-manager-container">
-        <HistoryManager />
-      </div>
+        <!-- 历史管理页面 -->
+        <div v-else-if="activeTab === 'history'" class="history-manager-container">
+          <HistoryManager />
+        </div>
 
-      <!-- 设置页：与其它页面同级的右侧内容，不再是弹窗 -->
-      <div v-else-if="activeTab === 'settings'" class="settings-page">
-        <SettingsShell
-          :active="activeTab === 'settings'"
-          :current-hotkey="newHotkey"
-          :current-capture-hotkey="newCaptureHotkey"
-          :autostart="autostart"
-          :dock-visible="dockVisible"
-          :accessibility-granted="accessibilityGranted"
-          :accessibility-repairing="accessibilityRepairing"
-          :screen-recording-granted="screenRecordingGranted"
-          :update-checking="updateChecking"
-          :update-status-text="updateStatusText"
-          :update-action-text="updateState.phase === 'ready' ? '重启并安装' : '检查更新'"
-          @update:current-hotkey="handleHotkeyChange"
-          @update:current-capture-hotkey="handleCaptureHotkeyChange"
-          @update:autostart="handleAutostartChange"
-          @update:dock-visible="handleDockVisibleChange"
-          @request-accessibility="handleRequestAccessibility"
-          @repair-accessibility="handleRepairAccessibility"
-          @refresh-accessibility="handleRefreshAccessibility"
-          @request-screen-recording="handleRequestScreenRecording"
-          @refresh-screen-recording="handleRefreshScreenRecording"
-          @clear-data="clearDataInSettings"
-          @update-action="handleUpdateAction"
-        />
-      </div>
-    </main>
+        <!-- 设置页 -->
+        <div v-else-if="activeTab === 'settings'" class="settings-page">
+          <SettingsShell
+            :active="activeTab === 'settings'"
+            :current-hotkey="currentHotkey"
+            :current-capture-hotkey="currentCaptureHotkey"
+            :autostart="autostart"
+            :dock-visible="dockVisible"
+            :accessibility-granted="accessibilityGranted"
+            :accessibility-repairing="accessibilityRepairing"
+            :screen-recording-granted="screenRecordingGranted"
+            :update-checking="updateChecking"
+            :update-status-text="updateStatusText"
+            :update-action-text="updateState.phase === 'ready' ? '重启并安装' : '检查更新'"
+            @update:current-hotkey="handleHotkeyApply"
+            @update:current-capture-hotkey="handleCaptureHotkeyApply"
+            @update:autostart="handleAutostartChange"
+            @update:dock-visible="handleDockVisibleChange"
+            @repair-accessibility="handleRepairAccessibility"
+            @refresh-accessibility="handleRefreshAccessibility"
+            @request-screen-recording="handleRequestScreenRecording"
+            @refresh-screen-recording="handleRefreshScreenRecording"
+            @clear-data="clearDataInSettings"
+            @update-action="handleUpdateAction"
+          />
+        </div>
+      </main>
     </div>
   </div>
 </template>
+
+<style scoped>
+.panel-toolbar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.item-count {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.source-device {
+  max-width: 92px;
+  padding: 1px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--hover-bg);
+  border-radius: var(--radius-pill);
+}
+
+.inline-preview-btn {
+  padding: 0 6px;
+  border: 1px solid var(--stroke-strong);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.inline-preview-btn:hover {
+  background: var(--hover-bg);
+  border-color: var(--accent);
+}
+
+.color-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inline-color-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--stroke-strong);
+  flex-shrink: 0;
+}
+</style>
